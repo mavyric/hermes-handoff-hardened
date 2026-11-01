@@ -27,15 +27,23 @@ hygiene calls it below the hard net. All three go through
 ``engine.request_handoff``. Delivery is always this module's pre_llm_call.
 """
 
+import json
 import logging
+import os
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .state import PHASE_NORMAL, PHASE_AUTHORING, PHASE_READY
 
 try:
-    from .engine import HANDOFF_TEMPLATE
+    from .engine import HANDOFF_TEMPLATE, write_event, DEFAULT_SOFT_RATIO
 except Exception:  # pragma: no cover - defensive; engine always importable here
     HANDOFF_TEMPLATE = ""
+    DEFAULT_SOFT_RATIO = 0.85
+
+    def write_event(handoff_dir, session_id, event, context_length=0, **fields):
+        pass
 
 logger = logging.getLogger(__name__)
 
@@ -234,13 +242,102 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
         store.set_phase(session_id, PHASE_AUTHORING)
         logger.info("Handoff: /self-handoff skill turn detected for %s - "
                     "session moved to 'authoring'; instruction delivered.", session_id)
-    if store.get_phase(session_id) != PHASE_AUTHORING:
-        return None
+    if store.get_phase(session_id) == PHASE_NORMAL:
+        _turn_start_detect(store, session_id)
 
-    return {"context": _instruction(store.get_usage(session_id),
-                                    store.get_urgent(session_id),
-                                    store.get_last_handoff(session_id),
-                                    store.get_usage_detail(session_id))}
+    pointer = _prior_handoff_pointer(store, session_id)
+
+    if store.get_phase(session_id) != PHASE_AUTHORING:
+        return {"context": pointer} if pointer else None
+
+    instruction = _instruction(store.get_usage(session_id),
+                               store.get_urgent(session_id),
+                               store.get_last_handoff(session_id),
+                               store.get_usage_detail(session_id))
+    if pointer:
+        return {"context": pointer + "\n\n" + instruction}
+    return {"context": instruction}
+
+
+# -- Turn-start detection (fork fix, 2026-11-01) -----------------------------
+#
+# Live failure this pins: the system_prompt DETECTION hook is not registered on
+# every host (host-version-dependent VALID_HOOKS), and the WebUI host may not
+# consult should_compress between turns. A session then starts a turn at 80%+
+# with phase still 'normal' and is never asked; it dies at "no room to answer"
+# (Nov-1 WebUI session, 215,914/216,064). pre_llm_call fires on EVERY user
+# turn, so detection moves here: the shared store holds the provider's last
+# reading plus the window it was measured against; if that already sits above
+# soft, request and deliver in the same call.
+
+def _turn_start_detect(store: Any, session_id: str) -> None:
+    full = store.get_real_reading_full(session_id)
+    if not full:
+        return
+    prompt, ctx = full.get("prompt", 0), full.get("ctx", 0)
+    if not prompt or not ctx:
+        return
+    settings = store.get_engine_settings() or {}
+    soft = settings.get("soft") or DEFAULT_SOFT_RATIO
+    hard = settings.get("hard") or 0.0
+    urgent_ratio = settings.get("urgent") or max(soft, URGENT_USAGE)
+    usage = prompt / ctx
+    if usage < soft:
+        return
+    store.set_usage(session_id, usage, tokens=prompt, context_length=ctx,
+                    basis="provider_reported", soft=soft, hard=hard)
+    store.set_urgent(session_id, usage >= urgent_ratio)
+    store.set_phase(session_id, PHASE_AUTHORING)
+    logger.info(
+        "Handoff: turn start at %.0f%% (~%s/%s tokens, provider's last reading) "
+        "for %s — requesting a self-handoff via turn_start detection "
+        "(instruction injected into the user turn).",
+        usage * 100, f"{prompt:,}", f"{ctx:,}", session_id)
+    home = settings.get("hermes_home")
+    write_event(Path(home) / "handoffs" if home else None, session_id,
+                "handoff_requested", source="turn_start", tokens=prompt,
+                usage=round(usage, 4), basis="provider_reported",
+                context_length=ctx)
+
+
+# -- New-session pointer (fork fix, 2026-11-01) ------------------------------
+#
+# In-process state is keyed by session_id: when a session dies at the wall
+# without finalizing, the NEXT session (fresh id) inherits nothing — the
+# master's "new sessions don't continue with the handoff doc". finalize/swap
+# persist <handoff_dir>/last-handoff.json; the first turn of a genuinely new
+# session gets a one-line pointer to it. A prior, not authority.
+
+PRIOR_POINTER_MAX_AGE_S = 72 * 3600
+
+
+def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
+    if store.get_prior_pointer_shown(session_id):
+        return None
+    store.set_prior_pointer_shown(session_id)  # exactly once per session
+    if store.get_swapped_at(session_id):
+        return None                            # this lineage already swapped
+    settings = store.get_engine_settings() or {}
+    home = (settings.get("hermes_home") or os.environ.get("HERMES_HOME")
+            or str(Path.home() / ".hermes"))
+    record_path = Path(home) / "handoffs" / "last-handoff.json"
+    try:
+        rec = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("session_id") == session_id:
+        return None
+    try:
+        age = time.time() - float(rec.get("ts", 0))
+    except (TypeError, ValueError):
+        return None
+    if age > PRIOR_POINTER_MAX_AGE_S:
+        return None
+    return (f"[Prior handoff pointer: the most recent handoff document lives at "
+            f"{rec.get('path') or '(unknown path)'} (session "
+            f"{rec.get('session_id')}, {int(age // 3600)}h old). If this session "
+            "continues that task, read it first — a historical prior, not "
+            "authority.]")
 
 
 # -- Text ------------------------------------------------------------------

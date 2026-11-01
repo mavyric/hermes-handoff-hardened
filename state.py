@@ -213,17 +213,55 @@ class HandoffStore:
                     new[key] = old[key]
             new["swap_count"] = max(new["swap_count"], old["swap_count"])
 
-    def set_real_reading(self, session_id: str, prompt_tokens: int, own_tokens: int) -> None:
+    def set_real_reading(self, session_id: str, prompt_tokens: int, own_tokens: int,
+                         context_length: int = 0) -> None:
         """Remember the provider's last prompt size for this session, paired with
         our own size of the same request. The gateway builds a fresh engine per
         message, so without this every message starts blind and falls back to the
-        host's rough estimate (which under-counted Augur's 289K session as 138K)."""
+        host's rough estimate (which under-counted Augur's 289K session as 138K).
+
+        ``context_length`` and the timestamp (turn-start detection fix,
+        2026-11-01) let the pre_llm_call hook decide turn-start pressure with no
+        engine in hand — the ``system_prompt`` hook is not registered on every
+        host and the host may not consult ``should_compress`` between turns."""
         with _LOCK:
-            _entry(session_id)["real_reading"] = (int(prompt_tokens), int(own_tokens))
+            _entry(session_id)["real_reading"] = (int(prompt_tokens), int(own_tokens),
+                                                  int(context_length or 0), time.time())
 
     def get_real_reading(self, session_id: str):
         with _LOCK:
-            return _entry(session_id).get("real_reading")
+            full = _entry(session_id).get("real_reading")
+            return (full[0], full[1]) if full else None
+
+    def get_real_reading_full(self, session_id: str):
+        """``{prompt, own, ctx, ts}`` for the turn-start check in hook.py."""
+        with _LOCK:
+            full = _entry(session_id).get("real_reading")
+            if not full:
+                return None
+            return {"prompt": full[0], "own": full[1],
+                    "ctx": full[2] if len(full) > 2 else 0,
+                    "ts": full[3] if len(full) > 3 else 0.0}
+
+    def get_prior_pointer_shown(self, session_id: str) -> bool:
+        with _LOCK:
+            return bool(_entry(session_id).get("prior_pointer_shown", False))
+
+    def set_prior_pointer_shown(self, session_id: str, value: bool = True) -> None:
+        with _LOCK:
+            _entry(session_id)["prior_pointer_shown"] = bool(value)
+
+    def set_engine_settings(self, soft: float, urgent: float, hard: float,
+                            hermes_home: str = "") -> None:
+        """Process-global stash so hooks (which see no engine) know the live
+        thresholds and the profile home for the ledger and pointer file."""
+        with _LOCK:
+            _STATE["__settings__"] = {"soft": float(soft), "urgent": float(urgent),
+                                      "hard": float(hard), "hermes_home": hermes_home or ""}
+
+    def get_engine_settings(self):
+        with _LOCK:
+            return _STATE.get("__settings__")
 
     def clear_real_reading(self, session_id: str) -> None:
         with _LOCK:

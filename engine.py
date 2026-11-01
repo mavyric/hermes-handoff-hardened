@@ -202,6 +202,25 @@ def _drop_orphan_tool_results(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]
     return msgs[i:]
 
 
+def write_event(handoff_dir, session_id: Optional[str], event: str,
+                context_length: int = 0, **fields: Any) -> None:
+    """Append one line to ``<handoff_dir>/events.jsonl``. Never raises.
+
+    Module-level so hook.py can ledger a turn-start request too (turn-start
+    detection fix, 2026-11-01) — the hook has no engine instance. Counts and
+    phases only; never transcript or handoff content."""
+    if not handoff_dir:
+        return
+    row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+           "session_id": session_id, "event": event,
+           "context_length": context_length, **fields}
+    try:
+        with open(Path(handoff_dir) / "events.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as exc:
+        logger.debug("Handoff: could not record event %s: %s", event, exc)
+
+
 class HandoffContextEngine(ContextEngine):
     """Context engine that swaps the transcript for an agent-authored handoff."""
 
@@ -418,6 +437,11 @@ class HandoffContextEngine(ContextEngine):
 
         self.store = HandoffStore()
         self.store.ensure_session(session_id)
+        # Process-global stash (thresholds + profile home) so the pre_llm_call
+        # hook can detect turn-start pressure and locate the ledger/pointer
+        # without an engine instance.
+        self.store.set_engine_settings(self.soft_ratio, self.urgent_ratio,
+                                       self.hard_ratio, str(self.hermes_home))
         old_id = kwargs.get("old_session_id")
         if kwargs.get("boundary_reason") == "compression" and old_id:
             self.store.inherit(old_id, session_id)
@@ -466,7 +490,9 @@ class HandoffContextEngine(ContextEngine):
             self._own_at_real = self._own_request_tokens
             self.awaiting_real_usage = False
             if self.store and self.session_id:
-                self.store.set_real_reading(self.session_id, prompt, self._own_request_tokens)
+                self.store.set_real_reading(self.session_id, prompt,
+                                            self._own_request_tokens,
+                                            context_length=self.context_length)
             self.last_preflight_tokens = prompt
             self.last_preflight_basis = BASIS_PROVIDER
 
@@ -550,6 +576,34 @@ class HandoffContextEngine(ContextEngine):
             return max(0, self.last_real_prompt_tokens - self._own_at_real)
         return ASSUMED_OVERHEAD_TOKENS
 
+    def _best_pressure(self, reported: int = 0,
+                       messages: Optional[List[Dict[str, Any]]] = None):
+        """``_pressure``, lifted by a host figure the messages can vouch for.
+
+        Returns ``(tokens, basis, lifted)``.
+
+        Fork fix (2026-11-01, the 99.9% death): the provider reading can be
+        several calls stale and our growth projection from it can still
+        under-read the real prompt — the paired own-estimate under-counts
+        structured tool blocks badly. Where the host's figure EXCEEDS
+        real+growth yet stays within ``ROUGH_TRUST_FACTOR`` of what the
+        messages themselves measure, the messages corroborate it: trust it,
+        labelled an engine estimate. On the Nov-1 session that turns the 172K
+        hygiene figure (against a 216K prompt) into a hard-net truncation
+        before the doomed API call, instead of a provider 'no room to answer'.
+
+        ``lifted`` means the messages themselves vouched for this figure —
+        the safety truncation's 'messages below hard' skip must not undo a
+        decision the messages were part of making.
+        """
+        tokens, basis = self._pressure(reported, messages)
+        reported = int(reported or 0)
+        if reported and tokens and reported > tokens:
+            own = _request_tokens(messages) if messages else self._own_request_tokens
+            if own and reported <= ROUGH_TRUST_FACTOR * (own + self._overhead_tokens()):
+                return reported, BASIS_ENGINE_ESTIMATE, True
+        return tokens, basis, False
+
     def _corroborated(self, basis: Optional[str],
                       messages: Optional[List[Dict[str, Any]]] = None) -> bool:
         """Whether a ``_pressure`` figure rests on something we can check.
@@ -624,7 +678,7 @@ class HandoffContextEngine(ContextEngine):
         # some calls and the provider's real count on others, and only the
         # latter is ever "measured" (see _pressure).
         self._host_consulted = True
-        tokens, basis = self._pressure(prompt_tokens)
+        tokens, basis, _lifted = self._best_pressure(prompt_tokens)
         if not tokens:
             # The last stored figure is a replay of whatever the host saw (the
             # gateway persists it as "actual"); it is no more trustworthy than
@@ -736,7 +790,7 @@ class HandoffContextEngine(ContextEngine):
         # phantom ~1.18M recorded on a fresh engine copy (nothing measured at
         # the time) became the basis of an in-turn truncation (Forge, 18:10:54).
         stored = reported or self.last_preflight_tokens or max(0, self.last_prompt_tokens)
-        tokens, basis = self._pressure(stored, messages)
+        tokens, basis, lifted = self._best_pressure(stored, messages)
         if not tokens:
             # Nothing reported at all: the messages themselves are all we have.
             own = _request_tokens(messages)
@@ -769,7 +823,8 @@ class HandoffContextEngine(ContextEngine):
             return messages
 
         return self._safety_truncate(messages, tokens=tokens, caller=caller,
-                                     basis=basis, reported=reported, force=force)
+                                     basis=basis, reported=reported, force=force,
+                                     trusted=lifted)
 
     def request_handoff(self, usage: float, source: str, tokens: int = 0,
                         session_id: Optional[str] = None,
@@ -829,16 +884,29 @@ class HandoffContextEngine(ContextEngine):
         the pre-in-process version, which this engine no longer writes. Counts
         and phases only; never transcript or handoff content.
         """
+        # request_handoff passes session_id explicitly (it may act for another
+        # id); it must not double-charge write_event's positional.
+        sid = fields.pop("session_id", self.session_id)
+        write_event(self.handoff_dir, sid, event,
+                    context_length=self.context_length, **fields)
+
+    def _write_prior_handoff_record(self, path_str: Optional[str],
+                                    content: str) -> None:
+        """Persist ``<handoff_dir>/last-handoff.json`` — a pointer to the
+        newest handoff document that OUTLIVES the session. In-process state is
+        keyed by session_id, so a fresh session cannot see the last swap; this
+        one small file is what lets hook.py seed a new session with a pointer.
+        Best-effort: a failed write must never block a swap or finalize."""
         if not self.handoff_dir:
             return
-        row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               "session_id": self.session_id, "event": event,
-               "context_length": self.context_length, **fields}
         try:
-            with open(self.handoff_dir / "events.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, sort_keys=True) + "\n")
+            self.handoff_dir.mkdir(parents=True, exist_ok=True)
+            payload = {"session_id": self.session_id, "path": str(path_str or ""),
+                       "ts": time.time(), "chars": len(content or "")}
+            (self.handoff_dir / "last-handoff.json").write_text(
+                json.dumps(payload), encoding="utf-8")
         except OSError as exc:
-            logger.debug("Handoff: could not record event %s: %s", event, exc)
+            logger.debug("Handoff: could not write last-handoff.json: %s", exc)
 
     def _swap_in_handoff(self, messages: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
         path_str = self.store.get_handoff_path(self.session_id) or "(captured at finalize)"
@@ -854,6 +922,10 @@ class HandoffContextEngine(ContextEngine):
         # Record the handoff for the layered prior before consuming it, so the
         # NEXT authoring cycle can carry still-relevant state forward.
         self.store.set_last_handoff(self.session_id, content)
+        # ...and persist a pointer so a NEW session (new session_id, in-process
+        # state starts blank) can still find the freshest handoff document.
+        self._write_prior_handoff_record(self.store.get_handoff_path(self.session_id)
+                                         or path_str, content)
 
         system_msgs = [m for m in messages if m.get("role") == "system"]
         non_system = [m for m in messages if m.get("role") != "system"]
@@ -950,6 +1022,7 @@ class HandoffContextEngine(ContextEngine):
         basis: Optional[str] = None,
         reported: int = 0,
         force: bool = False,
+        trusted: bool = False,
     ) -> List[Dict[str, Any]]:
         """Last-resort head/tail keep so the window is never exceeded.
 
@@ -985,12 +1058,18 @@ class HandoffContextEngine(ContextEngine):
             # a phantom 1.18M figure was the 18:10:54 truncation - the size
             # never said so.
             skip = "within_budget"
-        elif (not force and basis == BASIS_ENGINE_ESTIMATE and self.context_length
+        elif (not force and not trusted and basis == BASIS_ENGINE_ESTIMATE
+              and self.context_length
               and total_tokens + self._overhead_tokens()
               < self.context_length * self.hard_ratio):
             # The figure was discounted or derived from the messages, and the
             # messages plus fixed overhead still do not reach the hard net:
-            # nothing chopping them can relieve.
+            # nothing chopping them can relieve. NOT applied when the messages
+            # themselves vouched for the figure (``trusted``, _best_pressure):
+            # our own estimate under-counts structured tool blocks, so it
+            # cannot then claim the transcript is below the hard net the
+            # corroborated figure sits past (Nov-1: measured 172K, real
+            # prompt 216K).
             skip = "messages_below_hard"
         if skip:
             logger.warning(
@@ -1178,6 +1257,9 @@ class HandoffContextEngine(ContextEngine):
         self.store.set_phase(self.session_id, PHASE_READY)
         logger.info("Handoff: finalized for session %s at %s", self.session_id, path)
         self.record_event("handoff_finalized", path=str(path))
+        # Persist the pointer at finalize too: if the session dies between
+        # 'ready' and the swap, the newest document is still findable.
+        self._write_prior_handoff_record(str(path), content)
         return json.dumps({
             "status": "ready",
             "message": (

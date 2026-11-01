@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1091,6 +1092,163 @@ class MidTurnContinuationTests(unittest.TestCase):
         text = hook_mod._instruction(0.8, False)
         self.assertNotIn("Then stop and end your turn", text)
         self.assertRegex(text, r"(?i)continue the task")
+
+
+class MidTurnDeathFixTests(unittest.TestCase):
+    """Fork fixes of 2026-11-01. Three deaths (Oct 29 b64 WebUI 607-msg,
+    Oct 30 cron wiki-cleaning, Nov 1 GLM WebUI 215,914/216,064 'no room to
+    answer') share one signature: context crossed the thresholds inside one
+    long autonomous turn, and the instruction — delivered only at user-turn
+    starts via pre_llm_call — never reached the agent (or reached it into a
+    window with ~150 free tokens).
+
+    F1: the pre_llm_call hook DETECTS turn-start pressure from the shared
+        store's provider reading (the system_prompt hook is not registered on
+        this host) and injects the instruction in the SAME call.
+    F2: a host figure that exceeds real+growth yet stays within
+        ROUGH_TRUST_FACTOR of what the messages measure corroborates itself,
+        so a stale provider reading can no longer defer hygiene while the
+        real prompt already sits past the hard net.
+    F3: finalize/swap persist <handoff_dir>/last-handoff.json so the first
+        turn of a genuinely new session gets a pointer to the newest handoff
+        document — in-process state dies with the session_id.
+    """
+
+    def setUp(self):
+        state_mod._STATE.clear()
+        self.home = Path(tempfile.mkdtemp(prefix="handoff-test-midturn-"))
+        (self.home / "handoffs").mkdir(parents=True, exist_ok=True)
+        self.sid = f"sess-midturn-{self._testMethodName}"
+
+    def _engine(self, sid=None):
+        e = engine_mod.HandoffContextEngine()
+        e.on_session_start(sid or self.sid, hermes_home=str(self.home))
+        e.update_model(model="m", context_length=CTX)
+        return e
+
+    def _events(self):
+        path = self.home / "handoffs" / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    # -- F1: turn-start detection + delivery in one channel ---------------
+
+    def test_turn_start_above_soft_requests_and_injects_in_one_call(self):
+        e = self._engine()
+        e._own_request_tokens = 860_000
+        e.update_from_response({"prompt_tokens": 860_000})  # provider reading >= soft
+        self.assertEqual(state_mod.HandoffStore().get_phase(self.sid),
+                         state_mod.PHASE_NORMAL)
+
+        injected = hook_mod.pre_llm_call_handler(session_id=self.sid,
+                                                 user_message="continue")
+        self.assertIsNotNone(injected, "a turn starting above soft must be told NOW")
+        self.assertIn("finalize_handoff", injected["context"])
+        self.assertEqual(state_mod.HandoffStore().get_phase(self.sid),
+                         state_mod.PHASE_AUTHORING)
+        requests = [ev for ev in self._events() if ev["event"] == "handoff_requested"]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["source"], "turn_start")
+        self.assertEqual(requests[0]["basis"], "provider_reported")
+        # The instruction must quote the provider's figure, not invent one.
+        self.assertIn("860,000", injected["context"])
+
+    def test_turn_start_below_soft_stays_quiet(self):
+        e = self._engine()
+        e._own_request_tokens = 400_000
+        e.update_from_response({"prompt_tokens": 400_000})
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=self.sid,
+                                                        user_message="hello"))
+        self.assertEqual(state_mod.HandoffStore().get_phase(self.sid),
+                         state_mod.PHASE_NORMAL)
+        self.assertFalse([ev for ev in self._events()
+                          if ev["event"] == "handoff_requested"])
+
+    def test_turn_start_fires_only_once_per_cycle(self):
+        e = self._engine()
+        e._own_request_tokens = 880_000
+        e.update_from_response({"prompt_tokens": 880_000})
+        first = hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="a")
+        second = hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="b")
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)  # delivery continues while authoring...
+        requests = [ev for ev in self._events() if ev["event"] == "handoff_requested"]
+        self.assertEqual(len(requests), 1)  # ...but only one request is ledgered
+
+    # -- F2: corroborated host figure beats the stale real reading --------
+
+    def _stale_real_engine(self):
+        """Provider stopped reporting at 500K; the messages now measure ~830K
+        and the host says 930K — past the 900K hard net. Pre-fix the engine
+        trusted real+growth (830K), saw 83% < 90%, and DEFERRED into death."""
+        e = self._engine()
+        e._own_request_tokens = 500_000
+        e.update_from_response({"prompt_tokens": 500_000})
+        return e
+
+    def test_corroborated_host_figure_outranks_stale_real_reading(self):
+        e = self._stale_real_engine()
+        msgs = _heavy(830_000)
+        out = e.compress(msgs, current_tokens=930_000)
+        joined = "\n".join(str(m.get("content", "")) for m in out)
+        self.assertIn("CONTEXT SAFETY TRUNCATION", joined,
+                      "930K is past the 90% net and the messages vouch for it")
+
+    def test_uncorroborated_host_figure_still_defers(self):
+        # 2.9M is beyond 3x what 830K of messages can vouch for: still a
+        # phantom. The transcript survives untouched (the Augur/Forge rule).
+        e = self._stale_real_engine()
+        msgs = _heavy(830_000)
+        out = e.compress(msgs, current_tokens=2_900_000)
+        self.assertEqual(out, msgs)
+
+    # -- F3: the new-session pointer ---------------------------------------
+
+    def test_finalize_persists_the_pointer_without_waiting_for_the_swap(self):
+        e = self._engine()
+        state_mod.HandoffStore().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        doc = self.home / "h.md"
+        doc.write_text("## Objective\n- keep going\n")
+        e.handle_tool_call("finalize_handoff", {"confirm": True, "path": str(doc)})
+        rec = json.loads((self.home / "handoffs" / "last-handoff.json").read_text())
+        self.assertEqual(rec["session_id"], self.sid)
+        self.assertEqual(rec["path"], str(doc))
+
+    def test_new_session_first_turn_gets_the_pointer_once(self):
+        e = self._engine()
+        state_mod.HandoffStore().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        doc = self.home / "h.md"
+        doc.write_text("## Objective\n- keep going\n")
+        e.handle_tool_call("finalize_handoff", {"confirm": True, "path": str(doc)})
+
+        next_sid = self.sid + "-next"
+        self._engine(next_sid)  # host builds the next session's agent
+        first = hook_mod.pre_llm_call_handler(session_id=next_sid, user_message="hi")
+        self.assertIsNotNone(first)
+        self.assertIn("Prior handoff pointer", first["context"])
+        self.assertIn(str(doc), first["context"])
+        second = hook_mod.pre_llm_call_handler(session_id=next_sid, user_message="again")
+        self.assertIsNone(second, "the pointer is a seed, not a stalker")
+
+    def test_same_session_after_its_own_handoff_gets_no_pointer(self):
+        e = self._engine()
+        state_mod.HandoffStore().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        doc = self.home / "h.md"
+        doc.write_text("## Objective\n- keep going\n")
+        e.handle_tool_call("finalize_handoff", {"confirm": True, "path": str(doc)})
+        # Same session, next turn (swap pending): no pointer — it authored this.
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=self.sid,
+                                                        user_message="and now"))
+
+    def test_stale_pointer_record_is_ignored(self):
+        rec = {"session_id": "dead-session", "path": "/tmp/gone.md",
+               "ts": time.time() - 100 * 3600, "chars": 10}
+        (self.home / "handoffs" / "last-handoff.json").write_text(json.dumps(rec))
+        engine_mod.HandoffContextEngine().on_session_start(
+            self.sid + "-x", hermes_home=str(self.home))
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=self.sid + "-x",
+                                                        user_message="hi"))
 
 
 if __name__ == "__main__":
