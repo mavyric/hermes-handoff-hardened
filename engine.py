@@ -493,6 +493,16 @@ class HandoffContextEngine(ContextEngine):
                 self.store.set_real_reading(self.session_id, prompt,
                                             self._own_request_tokens,
                                             context_length=self.context_length)
+            elif not getattr(self, "_warned_unbound_write", False):
+                # An unbound engine copy used to skip this write silently,
+                # leaving the hook's store empty and turn-start detection
+                # dead for the whole process. Warn once so it is visible.
+                self._warned_unbound_write = True
+                logger.warning(
+                    "Handoff engine: real-reading write skipped — engine "
+                    "unbound (store=%s, session_id=%r); turn-start "
+                    "detection stays silent for this process until rebind",
+                    bool(self.store), self.session_id)
             self.last_preflight_tokens = prompt
             self.last_preflight_basis = BASIS_PROVIDER
 

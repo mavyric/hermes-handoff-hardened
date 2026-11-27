@@ -215,8 +215,8 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
     """
     if not session_id:
         return None
-    # Fork-local dispatch probe (2026-10-18): confirms whether this hook is
-    # invoked at all on this host. Remove after diagnosis.
+    # Permanent diagnostic (2026-10-18): confirms this hook is invoked on
+    # this host and identifies the turn being processed.
     logger.info("Handoff: pre_llm_call fired for %s (msg %.60r)", session_id,
                 str(kwargs.get("user_message") or ""))
 
