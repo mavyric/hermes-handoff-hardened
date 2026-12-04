@@ -34,7 +34,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .state import PHASE_NORMAL, PHASE_AUTHORING, PHASE_READY
+from .state import (PHASE_NORMAL, PHASE_AUTHORING, PHASE_READY,
+                    doc_budget, enforced_usage)
 
 try:
     from .engine import HANDOFF_TEMPLATE, write_event, DEFAULT_SOFT_RATIO
@@ -253,10 +254,153 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
     instruction = _instruction(store.get_usage(session_id),
                                store.get_urgent(session_id),
                                store.get_last_handoff(session_id),
-                               store.get_usage_detail(session_id))
+                               store.get_usage_detail(session_id),
+                               doc_tokens=_doc_budget_for(store, session_id))
     if pointer:
         return {"context": pointer + "\n\n" + instruction}
     return {"context": instruction}
+
+
+# -- Enforced authoring transaction (tool lockout + output clamp) ------------
+#
+# The live failure this pins (Dec 2026, session d1d95e3ec42c): the instruction
+# is delivered only at user-turn start, but a research turn can cross soft AND
+# hard between two turns (~60K tokens/minute of tool output observed). The
+# agent never saw the ask; the host's in-turn compressor truncated lossily four
+# times in one session. Fix: once usage crosses `enforce` (0.90 of the window,
+# ratio-based), the transaction is FORCED — research tools are refused at
+# pre_tool_call (the agent cannot spike the context further) and remaining
+# LLM calls are clamped (llm_request middleware) so the authoring itself fits
+# the reserve below the hard net. Whitelisted tools always pass, so a
+# cooperative agent is never punished; uncorroborated estimates never engage
+# enforcement (state.enforced_usage).
+
+ENFORCE_TOOLS_WHITELIST = frozenset({
+    "finalize_handoff",   # the exit from the transaction
+    "write_file", "patch",  # authoring the document
+    "read_file", "skill_view", "memory",  # cheap lookups at authoring time
+})
+
+
+def _doc_budget_for(store: Any, session_id: str) -> Optional[int]:
+    """Session-accurate document ceiling in tokens, or None when no context
+    length is known yet. Ratios come from the settings stash; W comes from the
+    session's own reading so interleaved models cannot race the global."""
+    settings = store.get_engine_settings() or {}
+    if "doc_ratio" not in settings:
+        return None
+    ctx = 0
+    reading = store.get_real_reading_full(session_id)
+    if reading:
+        ctx = reading.get("ctx") or 0
+    if not ctx:
+        ctx = (store.get_usage_detail(session_id) or {}).get("context_length") or 0
+    if not ctx:
+        return None
+    return doc_budget(ctx, settings.get("doc_ratio"),
+                      settings.get("doc_min_tokens", 2048),
+                      settings.get("doc_max_tokens", 16384))
+
+
+def _engage(store: Any, session_id: str, usage: float, ctx: int,
+            settings: Dict[str, Any]) -> None:
+    """One-time bookkeeping when an enforcement episode begins."""
+    if store.is_enforced(session_id):
+        return
+    store.set_enforced(session_id, True)
+    enforce = settings.get("enforce") or 0.90
+    logger.info(
+        "Handoff: ENFORCING authoring for %s — context at %.0f%% (>= %.0f%%); "
+        "research tools locked until finalize_handoff.",
+        session_id, usage * 100, enforce * 100)
+    home = settings.get("hermes_home")
+    write_event(Path(home) / "handoffs" if home else None, session_id,
+                "handoff_enforced", context_length=ctx,
+                usage=round(usage, 4), enforce=enforce)
+
+
+def pre_tool_call_handler(tool_name: str = "", session_id: str = "",
+                          **kwargs) -> Optional[Dict[str, Any]]:
+    """Refuse research tool calls while an enforced authoring episode runs.
+
+    Fires on EVERY tool call in the process, so the fast path (no session /
+    phase normal / usage below `enforce` / whitelisted tool) must stay cheap
+    and allocation-free. The background-review fork shares the parent's
+    session_id and cannot be identified here (no `agent`); its skill-update
+    tools are whitelisted, so worst case a reviewer loses one research call
+    while the parent is authoring under lockout.
+    """
+    if not session_id:
+        return None
+    from .state import HandoffStore
+    store = HandoffStore()
+    usage = enforced_usage(store, session_id)
+    if usage is None:
+        return None
+    if not tool_name or tool_name in ENFORCE_TOOLS_WHITELIST:
+        if store.is_enforced(session_id):
+            store.reset_block_count(session_id)
+        return None
+
+    settings = store.get_engine_settings() or {}
+    reading = store.get_real_reading_full(session_id)
+    ctx = (reading or {}).get("ctx") or (
+        store.get_usage_detail(session_id) or {}).get("context_length") or 0
+    _engage(store, session_id, usage, ctx, settings)
+    count = store.bump_block_count(session_id)
+    doc = _doc_budget_for(store, session_id)
+
+    budget = (f" Document <= {doc:,} tokens." if doc else "")
+    if count > 3:
+        message = (f"🛑 HANDOFF STILL LOCKED ({count} calls refused): context "
+                   f"is at {usage * 100:.0f}% and the transcript is about to be "
+                   f"truncated at the hard limit. Write the handoff NOW with "
+                   f"write_file and call finalize_handoff.{budget}")
+    else:
+        message = (f"🔒 HANDOFF ENFORCED: context at {usage * 100:.0f}%. "
+                   f"Tools are locked until you call finalize_handoff — write "
+                   f"your handoff document now (minimal reasoning; capture "
+                   f"in-progress state, do not finish the task).{budget} "
+                   f"(refused: {tool_name})")
+    home = settings.get("hermes_home")
+    write_event(Path(home) / "handoffs" if home else None, session_id,
+                "handoff_blocked", context_length=ctx,
+                tool=tool_name, count=count)
+    return {"action": "block", "message": message}
+
+
+def llm_request_middleware(request: Any = None, session_id: str = "",
+                           **kwargs) -> Optional[Dict[str, Any]]:
+    """Clamp per-call max_tokens for an enforced authoring episode.
+
+    ``max_tokens`` covers thinking + prose + tool-call arguments combined, so
+    one clamp bounds the whole transaction; the reserve above the enforce point
+    (10% of the window by default) is sized for it. Returns None (unchanged
+    request, no copy) unless the clamp actually lowers the figure.
+    """
+    if not isinstance(request, dict) or not session_id:
+        return None
+    from .state import HandoffStore
+    store = HandoffStore()
+    usage = enforced_usage(store, session_id)
+    if usage is None:
+        return None
+    settings = store.get_engine_settings() or {}
+    ratio = settings.get("authoring_clamp_ratio") or 0.08
+    reading = store.get_real_reading_full(session_id)
+    ctx = (reading or {}).get("ctx") or (
+        store.get_usage_detail(session_id) or {}).get("context_length") or 0
+    if not ctx:
+        return None
+    _engage(store, session_id, usage, ctx, settings)
+    clamp = int(ratio * ctx)
+    if clamp <= 0:
+        return None
+    current = request.get("max_tokens")
+    new = min(current, clamp) if current else clamp
+    if current is not None and new >= current:
+        return None
+    return {"request": {**request, "max_tokens": new}}
 
 
 # -- Turn-start detection (fork fix, 2026-11-01) -----------------------------
@@ -394,7 +538,8 @@ def _thresholds_phrase(detail: Optional[Dict[str, Any]]) -> str:
 
 
 def _instruction(usage: float, urgent: bool, prior: Optional[str] = None,
-                 detail: Optional[Dict[str, Any]] = None) -> str:
+                 detail: Optional[Dict[str, Any]] = None,
+                 doc_tokens: Optional[int] = None) -> str:
     phrase = _usage_phrase(usage, detail)
     limits = _thresholds_phrase(detail)
 
@@ -434,10 +579,15 @@ Write to this EXACT structure — keep every section, even when empty:
 
 {HANDOFF_TEMPLATE}""" if HANDOFF_TEMPLATE else ""
 
+    budget_block = (
+        f"\nBudget: keep the document under {doc_tokens:,} tokens — minimal\n"
+        "reasoning, write it directly.\n" if doc_tokens else ""
+    )
+
     return f"""{head}
 
 {pause}
-
+{budget_block}
 1. Write a COMPLETE successor handoff. Follow your `writing-a-self-handoff` skill
    for the craft — lead with the traps, pointer recoverable state, flag judgment
    calls, name your loose ends — but fit the result to the structure below so

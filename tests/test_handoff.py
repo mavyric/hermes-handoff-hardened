@@ -1251,5 +1251,168 @@ class MidTurnDeathFixTests(unittest.TestCase):
                                                         user_message="hi"))
 
 
+class HandoffEnforcementTests(unittest.TestCase):
+    """The enforced authoring transaction (Dec 2026 fix for the 4-lossy-
+    truncations-in-one-session death class).
+
+    Once corroborated usage crosses `enforce` (0.90 of W) while phase is
+    'authoring', research tools are refused at pre_tool_call and remaining LLM
+    calls are clamped — so the agent cannot spike past the hard net before it
+    authors. Whitelisted authoring tools always pass. A bare host estimate must
+    never engage enforcement.
+    """
+
+    def setUp(self):
+        state_mod._STATE.clear()
+        self.home = Path(tempfile.mkdtemp(prefix="handoff-test-enforce-"))
+        self.sid = f"sess-{self._testMethodName}"
+
+    def _engine(self, ctx=CTX):
+        e = engine_mod.HandoffContextEngine()
+        e.on_session_start(self.sid, hermes_home=str(self.home))
+        e.update_model(model="m", context_length=ctx)
+        return e
+
+    def _store(self):
+        return state_mod.HandoffStore()
+
+    def _authoring_at(self, e, prompt_tokens):
+        """Put the session in 'authoring' with a provider reading of
+        prompt_tokens (the corroborated figure enforcement keys on)."""
+        self._store().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        self._store().set_real_reading(self.sid, prompt_tokens,
+                                       own_tokens=prompt_tokens,
+                                       context_length=e.context_length)
+
+    def _events(self):
+        path = self.home / "handoffs" / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def _kinds(self):
+        return [ev["event"] for ev in self._events()]
+
+    # -- enforcement engages on a corroborated reading only ----------------
+
+    def test_host_estimate_alone_never_engages_enforcement(self):
+        e = self._engine()
+        self._store().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        # 95% but only a host estimate, no provider reading or measured messages.
+        # tokens is REAL here — the corroboration gate itself must refuse it.
+        self._store().set_usage(self.sid, 0.95, tokens=int(0.95 * e.context_length),
+                                context_length=e.context_length,
+                                basis="host_estimate")
+        self.assertIsNone(state_mod.enforced_usage(self._store(), self.sid))
+        self.assertIsNone(hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                                         session_id=self.sid))
+        self.assertNotIn("handoff_enforced", self._kinds())
+
+    def test_below_enforce_ratio_advisory_only_no_lockout(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.80 * e.context_length))  # 80% < 90%
+        self.assertIsNone(hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                                         session_id=self.sid))
+        self.assertNotIn("handoff_enforced", self._kinds())
+
+    def test_normal_phase_never_locks_even_at_full_context(self):
+        e = self._engine()
+        self._store().set_real_reading(self.sid, e.context_length, e.context_length,
+                                       context_length=e.context_length)
+        # phase stays 'normal'
+        self.assertIsNone(hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                                         session_id=self.sid))
+
+    # -- tool lockout -------------------------------------------------------
+
+    def test_research_tool_blocked_at_enforce(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.93 * e.context_length))
+        res = hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                             session_id=self.sid)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["action"], "block")
+        self.assertIn("finalize_handoff", res["message"])
+        self.assertIn("handoff_enforced", self._kinds())
+        self.assertIn("handoff_blocked", self._kinds())
+
+    def test_authoring_tools_never_blocked(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.99 * e.context_length))
+        for tool in ("write_file", "patch", "finalize_handoff"):
+            self.assertIsNone(hook_mod.pre_tool_call_handler(tool_name=tool,
+                                                             session_id=self.sid),
+                              f"{tool} must pass the lockout")
+        self.assertNotIn("handoff_blocked", self._kinds())
+
+    def test_block_message_escalates_after_three(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.95 * e.context_length))
+        first = hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                               session_id=self.sid)
+        self.assertIn("HANDOFF ENFORCED", first["message"])
+        for _ in range(3):
+            nxt = hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                                 session_id=self.sid)
+        self.assertIn("STILL LOCKED", nxt["message"])
+        # a whitelisted call resets the streak, so the next refusal is calm again
+        hook_mod.pre_tool_call_handler(tool_name="read_file", session_id=self.sid)
+        reset = hook_mod.pre_tool_call_handler(tool_name="browser_navigate",
+                                               session_id=self.sid)
+        self.assertIn("HANDOFF ENFORCED", reset["message"])
+
+    # -- output clamp middleware -------------------------------------------
+
+    def test_middleware_clamps_max_tokens_under_enforce(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.92 * e.context_length))
+        out = hook_mod.llm_request_middleware(request={"max_tokens": 999999},
+                                              session_id=self.sid)
+        self.assertIsNotNone(out)
+        expected = int(e.authoring_clamp_ratio * e.context_length)
+        self.assertEqual(out["request"]["max_tokens"], expected)
+
+    def test_middleware_leaves_small_max_tokens_untouched(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.92 * e.context_length))
+        small = int(e.authoring_clamp_ratio * e.context_length) // 2
+        self.assertIsNone(hook_mod.llm_request_middleware(
+            request={"max_tokens": small}, session_id=self.sid))
+
+    def test_middleware_noop_below_enforce(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.50 * e.context_length))
+        self.assertIsNone(hook_mod.llm_request_middleware(
+            request={"max_tokens": 999999}, session_id=self.sid))
+
+    # -- restore on phase leave --------------------------------------------
+
+    def test_clamp_released_when_phase_leaves_authoring(self):
+        e = self._engine()
+        self._authoring_at(e, int(0.95 * e.context_length))
+        self.assertIsNotNone(hook_mod.llm_request_middleware(
+            request={"max_tokens": 999999}, session_id=self.sid))
+        self._store().set_phase(self.sid, state_mod.PHASE_NORMAL)
+        # Same over-budget request now passes untouched — the episode is over.
+        self.assertIsNone(hook_mod.llm_request_middleware(
+            request={"max_tokens": 999999}, session_id=self.sid))
+        self.assertEqual(self._store().get_block_count(self.sid), 0)
+
+    # -- ratio math (128K and 512K windows) --------------------------------
+
+    def test_ratio_math_across_windows(self):
+        for ctx in (128_000, 512_000):
+            e = self._engine(ctx=ctx)
+            self.assertEqual(
+                e.doc_tokens(),
+                max(e.doc_min_tokens, min(e.doc_max_tokens,
+                                          int(e.doc_ratio * ctx))))
+            self.assertEqual(e.clamp_tokens(), int(e.authoring_clamp_ratio * ctx))
+            self.assertEqual(e.tail_budget(), int(e.keep_tokens_ratio * ctx))
+        # the 512K doc is ceiling-clamped, the 128K doc is not
+        big = self._engine(ctx=512_000)
+        self.assertEqual(big.doc_tokens(), big.doc_max_tokens)
+
+
 if __name__ == "__main__":
     unittest.main()

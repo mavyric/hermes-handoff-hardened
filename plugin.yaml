@@ -8,4 +8,5 @@ homepage: "https://github.com/witt3rd/hermes-handoff-context-engine"
 # registered conditionally in __init__.py — not declared here.)
 provides_hooks:
   - pre_llm_call
+  - pre_tool_call
 requirements: []   # pure standard library — no third-party dependencies

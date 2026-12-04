@@ -31,7 +31,7 @@ lost, which is harmless — just re-trigger ``/self-handoff``. The handoff
 import builtins
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 PHASE_NORMAL = "normal"
 PHASE_AUTHORING = "authoring"
@@ -56,9 +56,52 @@ def _entry(session_id: str) -> dict:
         e = {"phase": PHASE_NORMAL, "handoff_path": None, "swap_count": 0,
              "usage": 0.0, "urgent": False, "last_handoff": None,
              "usage_detail": None, "swapped_at": None,
-             "accepted_content": None}
+             "accepted_content": None,
+             "block_count": 0, "enforced": False}
         _STATE[session_id] = e
     return e
+
+
+def doc_budget(context_length: int, doc_ratio: float,
+               doc_min_tokens: int, doc_max_tokens: int) -> int:
+    """Handoff document ceiling: ``doc_ratio * W`` clamped to
+    ``[doc_min_tokens, doc_max_tokens]``. Pure so engine.py and hook.py share
+    one formula (the two module copies must never disagree on the budget)."""
+    if not context_length:
+        return doc_max_tokens
+    return max(doc_min_tokens, min(doc_max_tokens,
+                                   int(doc_ratio * context_length)))
+
+
+def enforced_usage(store: "HandoffStore", session_id: str):
+    """Usage (0..1) when the enforced authoring transaction is ACTIVE.
+
+    Active means: phase is 'authoring' AND the best available reading is
+    corroborated (provider-reported or engine-measured — a bare host estimate
+    may never trigger enforcement, same corroboration posture as
+    should_compress) AND it sits at or above ``enforce`` in the settings stash.
+
+    Returns the usage when enforced, else None. Lives here because the
+    pre_tool_call hook AND the llm_request middleware must reach the identical
+    verdict from identical data (neither sees an engine).
+    """
+    if store.get_phase(session_id) != PHASE_AUTHORING:
+        return None
+    settings = store.get_engine_settings() or {}
+    enforce = settings.get("enforce") or 0.90
+    usage = None
+    reading = store.get_real_reading_full(session_id)
+    if reading and reading.get("prompt") and reading.get("ctx"):
+        usage = reading["prompt"] / reading["ctx"]
+    else:
+        detail = store.get_usage_detail(session_id) or {}
+        basis = detail.get("basis")
+        if (basis and basis != "host_estimate"
+                and detail.get("tokens") and detail.get("context_length")):
+            usage = detail["tokens"] / detail["context_length"]
+    if usage is None or usage < enforce:
+        return None
+    return usage
 
 
 class HandoffStore:
@@ -78,10 +121,12 @@ class HandoffStore:
             e["phase"] = phase
             if phase == PHASE_NORMAL:
                 # A new cycle must not inherit the last cycle's measured
-                # figure, path, or accepted text.
+                # figure, path, or accepted text — nor an enforcement episode.
                 e["usage_detail"] = None
                 e["handoff_path"] = None
                 e["accepted_content"] = None
+                e["block_count"] = 0
+                e["enforced"] = False
 
     def get_handoff_path(self, session_id: str) -> Optional[str]:
         with _LOCK:
@@ -251,13 +296,46 @@ class HandoffStore:
         with _LOCK:
             _entry(session_id)["prior_pointer_shown"] = bool(value)
 
+    # -- Enforcement episode (tool lockout + clamp) --------------------------
+
+    def is_enforced(self, session_id: str) -> bool:
+        with _LOCK:
+            return bool(_entry(session_id).get("enforced", False))
+
+    def set_enforced(self, session_id: str, value: bool = True) -> None:
+        with _LOCK:
+            _entry(session_id)["enforced"] = bool(value)
+
+    def bump_block_count(self, session_id: str) -> int:
+        with _LOCK:
+            e = _entry(session_id)
+            e["block_count"] = int(e.get("block_count", 0)) + 1
+            return e["block_count"]
+
+    def get_block_count(self, session_id: str) -> int:
+        with _LOCK:
+            return int(_entry(session_id).get("block_count", 0))
+
+    def reset_block_count(self, session_id: str) -> None:
+        with _LOCK:
+            _entry(session_id)["block_count"] = 0
+
     def set_engine_settings(self, soft: float, urgent: float, hard: float,
-                            hermes_home: str = "") -> None:
+                            hermes_home: str = "", **enforcement: Any) -> None:
         """Process-global stash so hooks (which see no engine) know the live
-        thresholds and the profile home for the ledger and pointer file."""
+        thresholds and the profile home for the ledger and pointer file.
+
+        ``**enforcement`` carries the enforced-transaction ratios (enforce,
+        authoring_clamp_ratio, doc_ratio, doc_max_tokens, doc_min_tokens).
+        They are model-independent ratios/clamps; the per-model token figures
+        are computed from the session's own context length so interleaved
+        sessions on different models cannot race on this stash.
+        """
         with _LOCK:
             _STATE["__settings__"] = {"soft": float(soft), "urgent": float(urgent),
-                                      "hard": float(hard), "hermes_home": hermes_home or ""}
+                                      "hard": float(hard),
+                                      "hermes_home": hermes_home or "",
+                                      **enforcement}
 
     def get_engine_settings(self):
         with _LOCK:
@@ -274,4 +352,5 @@ class HandoffStore:
                 "swap_count": 0, "usage": 0.0, "urgent": False,
                 "last_handoff": None, "usage_detail": None,
                 "swapped_at": None, "accepted_content": None,
+                "block_count": 0, "enforced": False,
             }

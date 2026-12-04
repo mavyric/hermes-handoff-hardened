@@ -20,7 +20,8 @@ handoff + calls finalize_handoff → compress() swaps the transcript for it.
 """
 
 from .engine import HandoffContextEngine
-from .hook import system_prompt_handler, pre_llm_call_handler
+from .hook import (system_prompt_handler, pre_llm_call_handler,
+                   pre_tool_call_handler, llm_request_middleware)
 
 
 def register(ctx):
@@ -50,3 +51,17 @@ def register(ctx):
         ctx.register_hook("system_prompt", system_prompt_handler)
     if _valid("pre_llm_call"):
         ctx.register_hook("pre_llm_call", pre_llm_call_handler)
+    if _valid("pre_tool_call"):
+        ctx.register_hook("pre_tool_call", pre_tool_call_handler)
+
+    # Enforced authoring transaction: clamp per-call max_tokens while tools are
+    # locked (see hook.py). llm_request middleware can REWRITE provider kwargs
+    # — unlike pre_api_request, which is observer-only on this host. Older
+    # hosts without register_middleware simply keep the block-only path.
+    if hasattr(ctx, "register_middleware"):
+        try:
+            ctx.register_middleware("llm_request", llm_request_middleware)
+        except Exception:  # pragma: no cover - host without middleware support
+            logger = __import__("logging").getLogger(__name__)
+            logger.warning("Handoff: llm_request middleware unavailable; "
+                           "enforcement will block tools without clamping.")

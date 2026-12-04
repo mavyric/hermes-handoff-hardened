@@ -51,6 +51,18 @@ DEFAULT_PROTECT_LAST_N = 16
 # Recent raw transcript retained verbatim across a handoff swap, so the
 # successor has immediate working context (mirrors opencode's `keep.tokens`).
 DEFAULT_KEEP_TOKENS = 8000
+
+# -- Enforced authoring transaction (ratio-based) -------------------------
+# All budgets are ratios of the model's context window W (context_length),
+# which varies 128K-512K across deployments, so the effective token numbers are
+# computed at runtime, never hard-coded.
+DEFAULT_ENFORCE_RATIO = 0.90            # usage at which tool-call lockout engages
+DEFAULT_THINKING_BUDGET_RATIO = 0.04    # advisory thinking budget (instruction text)
+DEFAULT_DOC_RATIO = 0.04                # handoff document ceiling, as a fraction of W
+DEFAULT_AUTHORING_CLAMP_RATIO = 0.08    # per-API-call max_tokens clamp during enforcement
+DEFAULT_KEEP_TOKENS_RATIO = 0.04        # swap tail budget, as a fraction of W
+DEFAULT_DOC_MAX_TOKENS = 16384          # ceiling clamp on doc_ratio * W
+DEFAULT_DOC_MIN_TOKENS = 2048           # floor clamp on doc_ratio * W
 # Ceiling on the tail the LOSSY safety truncation retains, as a fraction of the
 # window. It is the last line of defence, so it must actually shrink the
 # transcript: 16 retained messages once measured ~1.19M tokens.
@@ -300,6 +312,25 @@ class HandoffContextEngine(ContextEngine):
         self.threshold_percent = self.hard_ratio
         self.keep_tokens = DEFAULT_KEEP_TOKENS
 
+        # Enforced authoring transaction (ratio-based). The effective token
+        # numbers are computed from context_length at runtime (see the
+        # doc_tokens / clamp_tokens / tail_budget methods); these are the ratios
+        # and clamps.
+        self.enforce_ratio = DEFAULT_ENFORCE_RATIO
+        self.thinking_budget_ratio = DEFAULT_THINKING_BUDGET_RATIO
+        self.doc_ratio = DEFAULT_DOC_RATIO
+        self.authoring_clamp_ratio = DEFAULT_AUTHORING_CLAMP_RATIO
+        self.keep_tokens_ratio = DEFAULT_KEEP_TOKENS_RATIO
+        self.doc_max_tokens = DEFAULT_DOC_MAX_TOKENS
+        self.doc_min_tokens = DEFAULT_DOC_MIN_TOKENS
+        # Absolute keep_tokens is an OPTIONAL cap on the ratio-based tail
+        # budget; it only binds when explicitly set in config (see _apply_settings).
+        self._keep_tokens_cap: Optional[int] = None
+        # NOTE: the per-call max_tokens clamp is applied by hook.py's
+        # llm_request middleware, not here — a context engine never receives
+        # the agent object, so it cannot rewrite provider kwargs itself. The
+        # ratios travel to the hook side through the settings stash below.
+
         # We fully own the returned message list, so head/tail protection is a
         # no-op for the handoff swap; it only matters for the safety fallback —
         # where a bigger tail meaningfully softens an already-lossy chop.
@@ -382,6 +413,33 @@ class HandoffContextEngine(ContextEngine):
         protect = _num("protect_last_n", DEFAULT_PROTECT_LAST_N, int)
         keep = _num("keep_tokens", DEFAULT_KEEP_TOKENS, int)
 
+        # Enforced authoring transaction ratios. Each must sit in (0, 1); a
+        # bad value falls back to its default with a loud warning (same posture
+        # as the soft/hard/urgent validation above).
+        def _ratio(key, default):
+            v = _num(key, default)
+            if not 0.0 < v < 1.0:
+                logger.warning(
+                    "Handoff: context.handoff.%s=%s is not in (0, 1); using %s.",
+                    key, v, default,
+                )
+                return default
+            return v
+
+        enforce = _ratio("enforce_ratio", DEFAULT_ENFORCE_RATIO)
+        thinking = _ratio("thinking_budget_ratio", DEFAULT_THINKING_BUDGET_RATIO)
+        doc_ratio = _ratio("doc_ratio", DEFAULT_DOC_RATIO)
+        clamp_ratio = _ratio("authoring_clamp_ratio", DEFAULT_AUTHORING_CLAMP_RATIO)
+        keep_ratio = _ratio("keep_tokens_ratio", DEFAULT_KEEP_TOKENS_RATIO)
+        doc_max = _num("doc_max_tokens", DEFAULT_DOC_MAX_TOKENS, int)
+        doc_min = _num("doc_min_tokens", DEFAULT_DOC_MIN_TOKENS, int)
+        if doc_min > doc_max:
+            logger.warning(
+                "Handoff: doc_min_tokens (%s) exceeds doc_max_tokens (%s); swapping.",
+                doc_min, doc_max,
+            )
+            doc_min, doc_max = doc_max, doc_min
+
         if not 0.0 < soft < 1.0 or not 0.0 < hard < 1.0:
             logger.warning(
                 "Handoff: ratios must be between 0 and 1 (got soft=%s hard=%s); "
@@ -410,6 +468,16 @@ class HandoffContextEngine(ContextEngine):
         self.protect_last_n = max(1, protect)
         self.keep_tokens = max(0, keep)
         self.threshold_percent = self.hard_ratio
+        self.enforce_ratio = enforce
+        self.thinking_budget_ratio = thinking
+        self.doc_ratio = doc_ratio
+        self.authoring_clamp_ratio = clamp_ratio
+        self.keep_tokens_ratio = keep_ratio
+        self.doc_max_tokens = max(0, doc_max)
+        self.doc_min_tokens = max(0, doc_min)
+        # The absolute keep_tokens caps the ratio-based tail budget only when it
+        # was explicitly set in config; otherwise the ratio alone governs.
+        self._keep_tokens_cap = max(0, keep) if "keep_tokens" in s else None
 
         logger.info(
             "Handoff: thresholds soft=%.2f urgent=%.2f hard=%.2f protect_last_n=%d keep_tokens=%d%s",
@@ -417,6 +485,34 @@ class HandoffContextEngine(ContextEngine):
             self.keep_tokens,
             "" if s else " (defaults — no context.handoff block in config.yaml)",
         )
+
+    # -- Ratio math (enforced authoring budgets) ---------------------------
+
+    def doc_tokens(self) -> int:
+        """Handoff document ceiling: ``doc_ratio * W`` clamped to
+        ``[doc_min_tokens, doc_max_tokens]``. W is the model's context window."""
+        w = self.context_length
+        if not w:
+            return self.doc_max_tokens
+        return max(self.doc_min_tokens, min(self.doc_max_tokens, int(self.doc_ratio * w)))
+
+    def clamp_tokens(self) -> int:
+        """Per-API-call ``max_tokens`` clamp during an enforcement episode:
+        ``authoring_clamp_ratio * W`` (covers thinking + prose + doc-as-tool-
+        argument combined). 0 means 'no window known' -> do not clamp."""
+        w = self.context_length
+        if not w:
+            return 0
+        return int(self.authoring_clamp_ratio * w)
+
+    def tail_budget(self) -> int:
+        """Swap tail budget: ``keep_tokens_ratio * W``, capped by the absolute
+        ``keep_tokens`` only when it was explicitly set in config."""
+        w = self.context_length
+        base = int(self.keep_tokens_ratio * w) if w else self.keep_tokens
+        if self._keep_tokens_cap is not None:
+            base = min(base, self._keep_tokens_cap)
+        return max(0, base)
 
     # -- Lifecycle ---------------------------------------------------------
 
@@ -437,11 +533,18 @@ class HandoffContextEngine(ContextEngine):
 
         self.store = HandoffStore()
         self.store.ensure_session(session_id)
-        # Process-global stash (thresholds + profile home) so the pre_llm_call
-        # hook can detect turn-start pressure and locate the ledger/pointer
-        # without an engine instance.
-        self.store.set_engine_settings(self.soft_ratio, self.urgent_ratio,
-                                       self.hard_ratio, str(self.hermes_home))
+        # Process-global stash (thresholds + profile home + enforcement ratios)
+        # so the pre_llm_call / pre_tool_call hooks and the llm_request
+        # middleware can detect turn-start pressure and enforce the authoring
+        # transaction without an engine instance.
+        self.store.set_engine_settings(
+            self.soft_ratio, self.urgent_ratio, self.hard_ratio,
+            str(self.hermes_home),
+            enforce=self.enforce_ratio,
+            authoring_clamp_ratio=self.authoring_clamp_ratio,
+            doc_ratio=self.doc_ratio,
+            doc_max_tokens=self.doc_max_tokens,
+            doc_min_tokens=self.doc_min_tokens)
         old_id = kwargs.get("old_session_id")
         if kwargs.get("boundary_reason") == "compression" and old_id:
             self.store.inherit(old_id, session_id)
@@ -989,7 +1092,7 @@ class HandoffContextEngine(ContextEngine):
             "keeping %d recent messages (~%s tokens, budget %s); new session "
             "starts at ~%s tokens excluding system prompt and tools",
             len(messages), len(content), path_str, len(tail), f"{tail_tokens:,}",
-            f"{self.keep_tokens:,}", f"{seed_tokens:,}",
+            f"{self.tail_budget():,}", f"{seed_tokens:,}",
         )
         return seed
 
@@ -1004,7 +1107,7 @@ class HandoffContextEngine(ContextEngine):
         force-kept. The handoff document is what carries state; a tail that
         restarts the session at or above soft only chains the next handoff.
         """
-        return self._bounded_tail(non_system, self.keep_tokens)
+        return self._bounded_tail(non_system, self.tail_budget())
 
     def _bounded_tail(self, non_system: List[Dict[str, Any]], budget: int,
                       max_messages: Optional[int] = None) -> List[Dict[str, Any]]:
