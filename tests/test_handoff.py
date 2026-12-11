@@ -1255,7 +1255,8 @@ class HandoffEnforcementTests(unittest.TestCase):
     """The enforced authoring transaction (Dec 2026 fix for the 4-lossy-
     truncations-in-one-session death class).
 
-    Once corroborated usage crosses `enforce` (0.90 of W) while phase is
+    Once corroborated usage crosses the engage point (default: the urgent
+    tier) while phase is
     'authoring', research tools are refused at pre_tool_call and remaining LLM
     calls are clamped — so the agent cannot spike past the hard net before it
     authors. Whitelisted authoring tools always pass. A bare host estimate must
@@ -1412,6 +1413,233 @@ class HandoffEnforcementTests(unittest.TestCase):
         # the 512K doc is ceiling-clamped, the 128K doc is not
         big = self._engine(ctx=512_000)
         self.assertEqual(big.doc_tokens(), big.doc_max_tokens)
+
+
+class UnboundEngineRebindTests(unittest.TestCase):
+    """Self-heal for unbound engine copies (Dec-10 2026 netwatch blackout).
+
+    The live failure: the agent was rebuilt through a path that skipped
+    on_session_start; the copy's provider readings were skipped
+    ('real-reading write skipped'), turn-start detection died for hours, the
+    session ran to 364K tokens on a 262K window with 'handoff NEVER
+    requested', and the host force-truncated it. Since then the hooks leave a
+    live-session hint (every user turn and every tool call) and an unbound
+    copy adopts a fresh hint in update_from_response instead of going blind.
+    """
+
+    def setUp(self):
+        state_mod._STATE.clear()
+        self.home = Path(tempfile.mkdtemp(prefix="handoff-test-rebind-"))
+        self.sid = f"sess-rebind-{self._testMethodName}"
+
+    def _store(self):
+        st = state_mod.HandoffStore()
+        st.set_engine_settings(0.75, 0.85, 0.90, str(self.home), enforce=0.85)
+        return st
+
+    def _events(self):
+        path = self.home / "handoffs" / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_unbound_copy_rebinds_from_fresh_hook_hint(self):
+        store = self._store()
+        store.note_live_session(self.sid)  # what both hooks do
+        e = engine_mod.HandoffContextEngine()  # unbound: no on_session_start
+        e.update_model(model="m", context_length=CTX)
+        e._own_request_tokens = 900_000
+        e.update_from_response({"prompt_tokens": 900_000})
+        self.assertEqual(e.session_id, self.sid)
+        reading = store.get_real_reading_full(self.sid)
+        self.assertIsNotNone(reading, "the provider reading must reach the store")
+        self.assertEqual(reading["prompt"], 900_000)
+        self.assertIn("engine_rebound", [ev["event"] for ev in self._events()])
+        # Detection is alive again: the next user turn gets the instruction.
+        injected = hook_mod.pre_llm_call_handler(session_id=self.sid,
+                                                 user_message="continue")
+        self.assertIsNotNone(injected)
+        self.assertIn("finalize_handoff", injected["context"])
+
+    def test_stale_hint_is_not_adopted(self):
+        store = self._store()
+        state_mod._STATE["__live_session__"] = (self.sid, time.time() - 100_000)
+        e = engine_mod.HandoffContextEngine()
+        e.update_model(model="m", context_length=CTX)
+        e._own_request_tokens = 900_000
+        e.update_from_response({"prompt_tokens": 900_000})
+        self.assertIsNone(e.session_id)
+        self.assertTrue(getattr(e, "_warned_unbound_write", False),
+                        "the once-per-copy warning must still cover the miss")
+        self.assertIsNone(store.get_real_reading_full(self.sid))
+
+    def test_bound_engine_keeps_its_own_session(self):
+        store = self._store()
+        other = "sess-other-interleaved"
+        e = engine_mod.HandoffContextEngine()
+        e.on_session_start(self.sid, hermes_home=str(self.home))
+        e.update_model(model="m", context_length=CTX)
+        store.note_live_session(other)  # another session touched the hooks
+        e._own_request_tokens = 900_000
+        e.update_from_response({"prompt_tokens": 900_000})
+        self.assertEqual(e.session_id, self.sid)
+        self.assertIsNone(store.get_real_reading_full(other))
+        self.assertEqual(store.get_real_reading_full(self.sid)["prompt"], 900_000)
+
+    def test_pre_tool_call_notes_the_live_session(self):
+        self._store()
+        res = hook_mod.pre_tool_call_handler(tool_name="terminal",
+                                             session_id=self.sid)
+        self.assertIsNone(res)  # no pressure, no enforcement — unchanged fast path
+        hint = state_mod.HandoffStore().get_live_session(60)
+        self.assertIsNotNone(hint)
+        self.assertEqual(hint[0], self.sid)
+
+
+class EnforceFromUrgentTests(unittest.TestCase):
+    """The tool lockout defaults to engaging at the URGENT tier (Dec-11 burst).
+
+    Live burst (session 4fc79e1ac06f): the request landed at 0.87 and the
+    agent stayed free to research until the old 0.90 engage point — two
+    parallel ~79K-char patch results (~20K tokens each) landed in ONE API
+    gap, usage jumped 0.87 -> 1.045, the lockout never got a call to refuse,
+    and the lossy fallback ate the session (kept 0 messages). The engage
+    point now defaults to the urgent tier; context.handoff.enforce_ratio is
+    an explicit override, validated to sit within [soft, hard].
+    """
+
+    def setUp(self):
+        state_mod._STATE.clear()
+        self.home = Path(tempfile.mkdtemp(prefix="handoff-test-urgent-"))
+        self.sid = f"sess-urgent-{self._testMethodName}"
+
+    def _engine_with(self, settings, ctx=CTX):
+        old = engine_mod._load_settings
+        engine_mod._load_settings = lambda: dict(settings)
+        try:
+            e = engine_mod.HandoffContextEngine()
+        finally:
+            engine_mod._load_settings = old
+        e.on_session_start(self.sid, hermes_home=str(self.home))
+        e.update_model(model="m", context_length=ctx)
+        return e
+
+    def test_default_engage_is_the_urgent_tier(self):
+        e = self._engine_with({"soft_ratio": 0.75, "urgent_ratio": 0.85,
+                               "hard_ratio": 0.90})
+        self.assertEqual(e.enforce_ratio, 0.85)
+
+    def test_explicit_enforce_ratio_still_wins(self):
+        e = self._engine_with({"soft_ratio": 0.75, "urgent_ratio": 0.85,
+                               "hard_ratio": 0.95, "enforce_ratio": 0.90})
+        self.assertEqual(e.enforce_ratio, 0.90)
+
+    def test_out_of_band_enforce_ratio_is_clamped(self):
+        e = self._engine_with({"soft_ratio": 0.75, "urgent_ratio": 0.85,
+                               "hard_ratio": 0.90, "enforce_ratio": 0.99})
+        self.assertEqual(e.enforce_ratio, 0.90)
+
+    def test_lockout_engages_between_urgent_and_hard(self):
+        # Exactly the burst shape: authoring with a corroborated reading at
+        # 0.86 — under the old 0.90 engage point this call went through and
+        # landed ~40K tokens of patch results.
+        e = self._engine_with({"soft_ratio": 0.75, "urgent_ratio": 0.85,
+                               "hard_ratio": 0.90})
+        st = state_mod.HandoffStore()
+        st.set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        st.set_real_reading(self.sid, int(0.86 * CTX), int(0.86 * CTX),
+                            context_length=CTX)
+        res = hook_mod.pre_tool_call_handler(tool_name="terminal",
+                                             session_id=self.sid)
+        self.assertIsNotNone(res, "research at 86% with urgent=0.85 must lock")
+        self.assertEqual(res["action"], "block")
+
+
+class LossyTailFloorTests(unittest.TestCase):
+    """The lossy fallback must never retain ZERO messages (Dec-11 amnesia).
+
+    Live failure: 137 messages -> 1 with 'kept 0, ~0 tokens' — the freshest
+    message was an assistant message carrying two huge patch tool-call
+    argument blobs, and _bounded_tail stops at the first message that does
+    not fit, so the retained tail was empty and the session resumed with no
+    working context at all. The fallback now trims the newest non-tool
+    message to fit instead of dropping it (tool results are not floored —
+    orphan results break providers; dangling tool_calls are stripped).
+    """
+
+    def setUp(self):
+        state_mod._STATE.clear()
+        self.home = Path(tempfile.mkdtemp(prefix="handoff-test-floor-"))
+        self.sid = f"sess-floor-{self._testMethodName}"
+
+    def _engine(self, ctx=100_000):
+        e = engine_mod.HandoffContextEngine()
+        e.on_session_start(self.sid, hermes_home=str(self.home))
+        e.update_model(model="m", context_length=ctx)
+        return e  # truncation tail budget = 10,000 tokens
+
+    def _events(self):
+        path = self.home / "handoffs" / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_huge_assistant_is_trimmed_not_dropped(self):
+        e = self._engine()
+        big_args = json.dumps({"new_string": "p" * 200_000})  # ~50K tokens
+        asst = {"role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "patch",
+                                             "arguments": big_args}}]}
+        msgs = [{"role": "system", "content": "sys"},
+                {"role": "user", "content": "fix it"}, asst]
+        result = e._safety_truncate(msgs, tokens=150_000, caller="in-turn",
+                                    basis=engine_mod.BASIS_PROVIDER)
+        floored = [m for m in result
+                   if m.get("role") != "system"
+                   and not m.get(engine_mod.COMPRESSED_SUMMARY_METADATA_KEY)]
+        self.assertEqual(len(floored), 1, "the newest message must be floored")
+        kept = floored[0]
+        self.assertEqual(kept["role"], "assistant")
+        self.assertNotIn("tool_calls", kept, "no dangling tool_use reference")
+        self.assertIn("trimmed", kept["content"])
+        self.assertLessEqual(engine_mod._message_tokens(kept),
+                             int(0.10 * e.context_length))
+        self.assertNotIn("p" * 200_000, json.dumps(kept))
+        lossy = [ev for ev in self._events() if ev["event"] == "lossy_truncation"]
+        self.assertTrue(lossy[0]["floor_trimmed"])
+        self.assertEqual(lossy[0]["tail_messages"], 1)
+
+    def test_huge_tool_result_is_not_floored(self):
+        e = self._engine()
+        tool = {"role": "tool", "tool_call_id": "c1", "content": "r" * 200_000}
+        msgs = [{"role": "system", "content": "sys"},
+                {"role": "user", "content": "go"}, tool]
+        result = e._safety_truncate(msgs, tokens=150_000, caller="in-turn",
+                                    basis=engine_mod.BASIS_PROVIDER)
+        # system + note only: an orphan tool result would break providers.
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["role"], "system")
+        self.assertIn("SAFETY TRUNCATION", result[1]["content"])
+        lossy = [ev for ev in self._events() if ev["event"] == "lossy_truncation"]
+        self.assertFalse(lossy[0]["floor_trimmed"])
+
+    def test_normal_sized_tail_still_kept_verbatim(self):
+        e = self._engine()
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(10):
+            msgs.append({"role": "user", "content": f"u{i} " + "u" * 30_000})
+        result = e._safety_truncate(msgs, tokens=150_000, caller="in-turn",
+                                    basis=engine_mod.BASIS_PROVIDER)
+        kept = [m for m in result
+                if m.get("role") != "system"
+                and not m.get(engine_mod.COMPRESSED_SUMMARY_METADATA_KEY)]
+        self.assertGreaterEqual(len(kept), 1)
+        self.assertTrue(all("trimmed by handoff" not in str(m.get("content"))
+                            for m in kept),
+                        "messages within budget are never touched")
+        lossy = [ev for ev in self._events() if ev["event"] == "lossy_truncation"]
+        self.assertFalse(lossy[0]["floor_trimmed"])
 
 
 if __name__ == "__main__":

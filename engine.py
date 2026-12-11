@@ -29,6 +29,7 @@ that call is deferred into a handoff request instead of a truncation (see
 
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,7 +57,10 @@ DEFAULT_KEEP_TOKENS = 8000
 # All budgets are ratios of the model's context window W (context_length),
 # which varies 128K-512K across deployments, so the effective token numbers are
 # computed at runtime, never hard-coded.
-DEFAULT_ENFORCE_RATIO = 0.90            # usage at which tool-call lockout engages
+DEFAULT_ENFORCE_RATIO = 0.90            # fallback only (no settings stash); the
+                                        # live engage point defaults to the
+                                        # URGENT tier — see _apply_settings —
+                                        # overridable via enforce_ratio
 DEFAULT_THINKING_BUDGET_RATIO = 0.04    # advisory thinking budget (instruction text)
 DEFAULT_DOC_RATIO = 0.04                # handoff document ceiling, as a fraction of W
 DEFAULT_AUTHORING_CLAMP_RATIO = 0.08    # per-API-call max_tokens clamp during enforcement
@@ -85,6 +89,10 @@ MAX_HANDOFF_BYTES = 512 * 1024
 # A truncation that keeps at least this fraction of the transcript's size is not
 # relief, it is a rotation: it renames the session and frees nothing.
 NO_RELIEF_KEPT_FRACTION = 0.9
+# Freshness window for the hooks' live-session hint when an unbound engine copy
+# self-heals (see update_from_response). Long enough to cover one turn with
+# slow tools; short enough that a hint left by a dead session is not adopted.
+LIVE_SESSION_REBIND_MAX_AGE_S = 900.0
 BASIS_PROVIDER = "provider_reported"   # the API's own prompt_tokens (real)
 BASIS_HOST_ESTIMATE = "host_estimate"   # the host's rough / stored figure
 BASIS_ENGINE_ESTIMATE = "engine_estimate"  # our own char-based estimate
@@ -212,6 +220,71 @@ def _drop_orphan_tool_results(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]
     while i < len(msgs) and msgs[i].get("role") == "tool":
         i += 1
     return msgs[i:]
+
+
+def _fit_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
+    """Shrink a copy of ``msg`` so it costs at most ``budget`` tokens, or None.
+
+    Floor for the LOSSY safety fallback only (the swap tail still drops
+    over-budget messages — the handoff document carries that state). Dec-11
+    live failure: the freshest messages were a pair of ~79K-char patch results
+    behind an assistant message carrying their tool-call arguments;
+    ``_bounded_tail`` stopped at the first message that did not fit and kept
+    ZERO messages — the session woke with total amnesia. The last line of
+    defence must retain something: shrink the newest message instead of
+    dropping it. Tool-call ids survive (so retained tool results keep their
+    reference) with arguments stubbed to valid empty JSON; text content is
+    slice-kept; images cannot be sliced and are dropped.
+    """
+    if _message_tokens(msg) <= budget:
+        return msg
+    fitted = dict(msg)
+    if fitted.get("tool_calls"):
+        slim = []
+        for call in fitted["tool_calls"]:
+            if isinstance(call, dict):
+                call = dict(call)
+                fn = call.get("function")
+                if isinstance(fn, dict):
+                    fn = dict(fn)
+                    fn["arguments"] = "{}"
+                    call["function"] = fn
+            slim.append(call)
+        fitted["tool_calls"] = slim
+    rest = {k: v for k, v in fitted.items() if k not in ("content", "api_content")}
+    try:
+        rest_len = len(json.dumps(rest, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        rest_len = len(str(rest))
+    chars = max(0, budget * 4 - rest_len - 100)
+    marker = " […trimmed by handoff safety truncation…]"
+    sidecar = fitted.get("api_content")
+    if isinstance(sidecar, str) and sidecar:
+        fitted["api_content"] = sidecar[:chars] + marker
+    content = fitted.get("content")
+    if isinstance(content, str):
+        fitted["content"] = content[:chars] + marker
+    elif isinstance(content, list):
+        parts: List[Dict[str, Any]] = []
+        left = chars
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in _IMAGE_PARTS:
+                continue
+            text = part.get("text") if isinstance(part, dict) else part
+            if not isinstance(text, str):
+                text = (json.dumps(part, ensure_ascii=False, default=str)
+                        if isinstance(part, dict) else str(text))
+            if left <= 0:
+                break
+            parts.append({"type": "text", "text": text[:left]})
+            left -= len(text)
+        parts.append({"type": "text", "text": marker})
+        fitted["content"] = parts
+    if _message_tokens(fitted) <= budget:
+        return fitted
+    fitted["content"] = "[oversized message trimmed by handoff safety truncation]"
+    fitted.pop("api_content", None)
+    return fitted if _message_tokens(fitted) <= budget else None
 
 
 def write_event(handoff_dir, session_id: Optional[str], event: str,
@@ -426,7 +499,6 @@ class HandoffContextEngine(ContextEngine):
                 return default
             return v
 
-        enforce = _ratio("enforce_ratio", DEFAULT_ENFORCE_RATIO)
         thinking = _ratio("thinking_budget_ratio", DEFAULT_THINKING_BUDGET_RATIO)
         doc_ratio = _ratio("doc_ratio", DEFAULT_DOC_RATIO)
         clamp_ratio = _ratio("authoring_clamp_ratio", DEFAULT_AUTHORING_CLAMP_RATIO)
@@ -468,6 +540,26 @@ class HandoffContextEngine(ContextEngine):
         self.protect_last_n = max(1, protect)
         self.keep_tokens = max(0, keep)
         self.threshold_percent = self.hard_ratio
+        # Tool-lockout engage point. Default: the URGENT tier — the point
+        # where the delivered instruction already says STOP. Lesson of the
+        # Dec-11 burst (session 4fc79e1ac06f): engaging at 0.90 left the agent
+        # free to keep calling research tools after a request at 0.87 — two
+        # parallel ~79K-char patch results (~20K tokens each) landed in one
+        # API gap, usage jumped 0.87 -> 1.045, the lockout never saw a tool
+        # call to stop, and the lossy fallback ate the session. An explicit
+        # `enforce_ratio` must sit within [soft, hard].
+        enforce = _num("enforce_ratio", urgent)
+        if not 0.0 < enforce < 1.0:
+            logger.warning(
+                "Handoff: context.handoff.enforce_ratio=%s is not in (0, 1); "
+                "using the urgent tier (%s).", enforce, urgent)
+            enforce = urgent
+        elif "enforce_ratio" in s and not soft <= enforce <= hard:
+            clamped = min(max(enforce, soft), hard)
+            logger.warning(
+                "Handoff: enforce_ratio (%s) must sit within [%s, %s]; "
+                "clamping to %s.", enforce, soft, hard, clamped)
+            enforce = clamped
         self.enforce_ratio = enforce
         self.thinking_budget_ratio = thinking
         self.doc_ratio = doc_ratio
@@ -592,6 +684,12 @@ class HandoffContextEngine(ContextEngine):
             self.last_real_prompt_tokens = prompt
             self._own_at_real = self._own_request_tokens
             self.awaiting_real_usage = False
+            if not self.store or not self.session_id:
+                # Self-heal before giving the reading up: an unbound copy used
+                # to skip this write and stay blind for the life of the agent
+                # (Dec-10 netwatch session: 364K tokens on a 262K window,
+                # 'handoff NEVER requested', forced lossy truncation).
+                self._try_rebind_from_live_session()
             if self.store and self.session_id:
                 self.store.set_real_reading(self.session_id, prompt,
                                             self._own_request_tokens,
@@ -608,6 +706,49 @@ class HandoffContextEngine(ContextEngine):
                     bool(self.store), self.session_id)
             self.last_preflight_tokens = prompt
             self.last_preflight_basis = BASIS_PROVIDER
+
+    def _try_rebind_from_live_session(self) -> bool:
+        """Self-heal an engine copy that was built without ``on_session_start``.
+
+        The hooks receive the live ``session_id`` on every user turn and every
+        tool call and leave it as a process-global hint; an unbound copy adopts
+        a hint that is fresh within ``LIVE_SESSION_REBIND_MAX_AGE_S`` instead
+        of dropping its provider reading forever. Where several sessions
+        interleave in one process the hint can mis-attribute a reading — the
+        cost is one early handoff request, against the detection blackout this
+        heals (a session ran to 364K on a 262K window unasked). Binding sticks:
+        the same copy will not re-resolve on later calls.
+        """
+        if self.store is None:
+            self.store = HandoffStore()
+        hint = self.store.get_live_session(LIVE_SESSION_REBIND_MAX_AGE_S)
+        if not hint:
+            return False
+        sid, seen = hint
+        if not self.session_id:
+            self.session_id = sid
+        settings = self.store.get_engine_settings() or {}
+        home = (settings.get("hermes_home") or os.environ.get("HERMES_HOME")
+                or str(Path.home() / ".hermes"))
+        self.hermes_home = Path(home)
+        self.handoff_dir = self.hermes_home / "handoffs"
+        try:
+            self.handoff_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self.store.ensure_session(self.session_id)
+        self.compression_count = self.store.get_swap_count(self.session_id)
+        reading = self.store.get_real_reading(self.session_id)
+        if reading and reading[0] > 0:
+            self.last_real_prompt_tokens, self._own_at_real = reading
+            self.awaiting_real_usage = False
+        logger.warning(
+            "Handoff engine self-healed: rebound unbound copy to live session "
+            "%s (hook hint %.0fs old, context_length=%s).",
+            self.session_id, time.time() - seen, f"{self.context_length:,}")
+        self.record_event("engine_rebound", session_id=self.session_id,
+                          hint_age_s=int(time.time() - seen))
+        return True
 
     def note_request_rough_estimate(self, rough_tokens: int) -> None:
         """Host's rough estimate of the request about to be sent. Diagnostic only."""
@@ -1151,6 +1292,20 @@ class HandoffContextEngine(ContextEngine):
         budget = int(self.context_length * TRUNCATION_TAIL_RATIO) or DEFAULT_KEEP_TOKENS * 10
         tail = self._bounded_tail(non_system, budget,
                                   max_messages=max(1, self.protect_last_n))
+        # Floor (Dec-11 fix): the tail walk stops at the first message that
+        # does not fit, so a huge freshest message used to keep ZERO messages
+        # (137 -> 1, total amnesia). The last line of defence retains
+        # something: trim the newest message instead of dropping it. Tool
+        # results are not floored (orphan results break providers), and an
+        # assistant floor drops tool_calls so no dangling tool_use reference
+        # survives into the next request.
+        floor_trimmed = False
+        if not tail and non_system:
+            fitted = _fit_message(non_system[-1], budget)
+            if fitted is not None and fitted.get("role") != "tool":
+                fitted.pop("tool_calls", None)
+                tail = [fitted]
+                floor_trimmed = True
 
         # A truncation that keeps (nearly) everything is a rotation, not relief:
         # it mints a new session id, frees nothing, and the next message does it
@@ -1216,7 +1371,10 @@ class HandoffContextEngine(ContextEngine):
             why = ("The context limit was reached before a handoff was ever "
                    "requested (no handoff instruction reached this session).")
         oversized = ""
-        if len(tail) < min(len(non_system), max(1, self.protect_last_n)):
+        if floor_trimmed:
+            oversized = (" The most recent message was too large to keep whole; "
+                         "it is retained, trimmed to fit.")
+        elif len(tail) < min(len(non_system), max(1, self.protect_last_n)):
             oversized = (" Some recent messages were too large to keep and were "
                          "dropped too.")
         note = {
@@ -1253,6 +1411,7 @@ class HandoffContextEngine(ContextEngine):
                           basis=basis, reported_tokens=reported,
                           own_tokens=total_tokens,
                           handoff_requested=requested,
+                          floor_trimmed=floor_trimmed,
                           messages_in=len(messages), messages_out=len(result),
                           tail_messages=len(tail), tail_tokens=tail_tokens)
         return result

@@ -296,6 +296,32 @@ class HandoffStore:
         with _LOCK:
             _entry(session_id)["prior_pointer_shown"] = bool(value)
 
+    # -- Live-session hint (self-heal for unbound engine copies) ------------
+
+    def note_live_session(self, session_id: str) -> None:
+        """Record the session the hooks are currently serving.
+
+        The hooks receive a ``session_id`` on every user turn (pre_llm_call)
+        and every tool call (pre_tool_call); an engine copy that was built
+        without ``on_session_start`` (the Dec-2026 detection blackout: agent
+        rebuilt through a path that skipped binding, real readings skipped
+        for 8 hours, session died at 364K on a 262K window) adopts this hint
+        instead of dropping its provider reading.
+        """
+        with _LOCK:
+            _STATE["__live_session__"] = (session_id, time.time())
+
+    def get_live_session(self, max_age_s: float):
+        """``(session_id, seen_ts)`` if a hook fired within ``max_age_s``, else None."""
+        with _LOCK:
+            rec = _STATE.get("__live_session__")
+            if not rec:
+                return None
+            sid, ts = rec
+            if time.time() - ts > max_age_s:
+                return None
+            return sid, ts
+
     # -- Enforcement episode (tool lockout + clamp) --------------------------
 
     def is_enforced(self, session_id: str) -> bool:

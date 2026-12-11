@@ -235,6 +235,9 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
     from .state import HandoffStore
 
     store = HandoffStore()
+    # Live-session hint for engine self-heal (engine._try_rebind_from_live_session):
+    # a copy built without on_session_start must not stay blind forever.
+    store.note_live_session(session_id)
     # Manual trigger: a /self-handoff skill turn IS the request (see
     # _SELF_HANDOFF_INVOCATION). Record it, then let delivery proceed — the
     # skill's own directive and this instruction ask for the same thing.
@@ -267,13 +270,18 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
 # is delivered only at user-turn start, but a research turn can cross soft AND
 # hard between two turns (~60K tokens/minute of tool output observed). The
 # agent never saw the ask; the host's in-turn compressor truncated lossily four
-# times in one session. Fix: once usage crosses `enforce` (0.90 of the window,
-# ratio-based), the transaction is FORCED — research tools are refused at
+# times in one session. Fix: once usage crosses the engage point while the
+# transaction is live — default the URGENT tier (where the instruction already
+# says STOP), overridable via context.handoff.enforce_ratio — the transaction is
+# FORCED: research tools are refused at
 # pre_tool_call (the agent cannot spike the context further) and remaining
 # LLM calls are clamped (llm_request middleware) so the authoring itself fits
 # the reserve below the hard net. Whitelisted tools always pass, so a
 # cooperative agent is never punished; uncorroborated estimates never engage
-# enforcement (state.enforced_usage).
+# enforcement (state.enforced_usage). The engage default moved from 0.90 to the
+# urgent tier after Dec-11: agents kept burning the 0.75->0.90 band with
+# big-result research calls (two ~20K-token patch results in one API gap jumped
+# 0.87 -> 1.045) and the lockout never got a call to refuse.
 
 ENFORCE_TOOLS_WHITELIST = frozenset({
     "finalize_handoff",   # the exit from the transaction
@@ -334,6 +342,7 @@ def pre_tool_call_handler(tool_name: str = "", session_id: str = "",
         return None
     from .state import HandoffStore
     store = HandoffStore()
+    store.note_live_session(session_id)  # engine self-heal hint (see hook top)
     usage = enforced_usage(store, session_id)
     if usage is None:
         return None
