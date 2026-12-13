@@ -238,6 +238,8 @@ def pre_llm_call_handler(session_id: str = "", **kwargs) -> Optional[Dict[str, A
     # Live-session hint for engine self-heal (engine._try_rebind_from_live_session):
     # a copy built without on_session_start must not stay blind forever.
     store.note_live_session(session_id)
+    # Lane liveness for the prior-handoff pointer (see _touch_lane_stamp).
+    _touch_lane_stamp(store, session_id)
     # Manual trigger: a /self-handoff skill turn IS the request (see
     # _SELF_HANDOFF_INVOCATION). Record it, then let delivery proceed — the
     # skill's own directive and this instruction ask for the same thing.
@@ -343,6 +345,8 @@ def pre_tool_call_handler(tool_name: str = "", session_id: str = "",
     from .state import HandoffStore
     store = HandoffStore()
     store.note_live_session(session_id)  # engine self-heal hint (see hook top)
+    # Lane liveness stamp (throttled dict lookup on the hot path).
+    _touch_lane_stamp(store, session_id)
     usage = enforced_usage(store, session_id)
     if usage is None:
         return None
@@ -463,6 +467,85 @@ def _turn_start_detect(store: Any, session_id: str) -> None:
 
 PRIOR_POINTER_MAX_AGE_S = 72 * 3600
 
+# -- Lane liveness gate (fork fix, 2026-12-13) --------------------------------
+#
+# last-handoff.json is profile-global, so the pointer above fired for EVERY
+# new session inside the TTL — including while the authoring session was
+# still mid-task, each of its swaps re-arming the record. An unrelated new
+# session then read the live lane's document: wasted time and tokens. The
+# pointer is a dead-lane net, so gate it on liveness. Both hooks stamp
+# <handoff_dir>/live/<session_id> (throttled to one touch/minute); while the
+# record's author has stamped within LANE_ALIVE_IDLE_S the lane is alive and
+# the pointer stays hidden. Stamps live on disk because the gateway process
+# and the WebUI container are separate processes sharing one ~/.hermes.
+# Once the lane falls silent past the window, the net works exactly as
+# before: the next new session inherits the pointer to the last finalized doc.
+
+LANE_STAMP_DIRNAME = "live"
+LANE_STAMP_THROTTLE_S = 60.0
+LANE_ALIVE_IDLE_S = 15 * 60.0
+LANE_STAMP_PRUNE_S = 7 * 24 * 3600
+_LANE_STAMP_TRACK_MAX = 512
+
+_lane_stamped_at: Dict[str, float] = {}  # per-process touch throttle
+_lane_pruned_at = 0.0
+
+
+def _handoff_dir_for(store: Any) -> Path:
+    settings = store.get_engine_settings() or {}
+    home = (settings.get("hermes_home") or os.environ.get("HERMES_HOME")
+            or str(Path.home() / ".hermes"))
+    return Path(home) / "handoffs"
+
+
+def _lane_stamp_name(session_id: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
+
+
+def _touch_lane_stamp(store: Any, session_id: str) -> None:
+    """Best-effort per-session liveness stamp, at most one touch per minute.
+
+    Callers are hot paths (every user turn, every tool call): the throttle
+    check must stay a dict lookup, and no I/O error may escape.
+    """
+    global _lane_pruned_at
+    now = time.time()
+    if _lane_stamped_at.get(session_id, 0.0) + LANE_STAMP_THROTTLE_S > now:
+        return
+    _lane_stamped_at[session_id] = now
+    if len(_lane_stamped_at) > _LANE_STAMP_TRACK_MAX:
+        cutoff = now - 4 * 3600
+        for sid in [s for s, t in _lane_stamped_at.items()
+                    if t < cutoff and s != session_id]:
+            _lane_stamped_at.pop(sid, None)
+    try:
+        lane_dir = _handoff_dir_for(store) / LANE_STAMP_DIRNAME
+        lane_dir.mkdir(parents=True, exist_ok=True)
+        with open(lane_dir / _lane_stamp_name(session_id), "a"):
+            os.utime(lane_dir / _lane_stamp_name(session_id), None)
+        if _lane_pruned_at + 3600 < now:
+            _lane_pruned_at = now
+            for p in lane_dir.iterdir():
+                try:
+                    if now - p.stat().st_mtime > LANE_STAMP_PRUNE_S:
+                        p.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass  # liveness is a hint, never a failure
+
+
+def _lane_is_alive(store: Any, author_session_id: str) -> bool:
+    """True while the authoring session stamped within LANE_ALIVE_IDLE_S."""
+    if not author_session_id:
+        return False
+    try:
+        stamp = (_handoff_dir_for(store) / LANE_STAMP_DIRNAME
+                 / _lane_stamp_name(author_session_id))
+        return time.time() - stamp.stat().st_mtime < LANE_ALIVE_IDLE_S
+    except OSError:
+        return False  # no stamp (pre-fix author or pruned): show the pointer
+
 
 def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
     if store.get_prior_pointer_shown(session_id):
@@ -486,6 +569,8 @@ def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
         return None
     if age > PRIOR_POINTER_MAX_AGE_S:
         return None
+    if _lane_is_alive(store, str(rec.get("session_id") or "")):
+        return None  # the authoring lane is still working — not a dead lane
     return (f"[Prior handoff pointer: the most recent handoff document lives at "
             f"{rec.get('path') or '(unknown path)'} (session "
             f"{rec.get('session_id')}, {int(age // 3600)}h old). If this session "

@@ -1116,6 +1116,7 @@ class MidTurnDeathFixTests(unittest.TestCase):
 
     def setUp(self):
         state_mod._STATE.clear()
+        hook_mod._lane_stamped_at.clear()
         self.home = Path(tempfile.mkdtemp(prefix="handoff-test-midturn-"))
         (self.home / "handoffs").mkdir(parents=True, exist_ok=True)
         self.sid = f"sess-midturn-{self._testMethodName}"
@@ -1249,6 +1250,77 @@ class MidTurnDeathFixTests(unittest.TestCase):
             self.sid + "-x", hermes_home=str(self.home))
         self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=self.sid + "-x",
                                                         user_message="hi"))
+
+    # -- F4: lane-liveness gating of the pointer (fork fix 2026-12-13) ------
+
+    def _finalize_doc(self, e):
+        state_mod.HandoffStore().set_phase(self.sid, state_mod.PHASE_AUTHORING)
+        doc = self.home / "h.md"
+        doc.write_text("## Objective\n- keep going\n")
+        e.handle_tool_call("finalize_handoff", {"confirm": True, "path": str(doc)})
+        return doc
+
+    def test_live_lane_suppresses_the_pointer(self):
+        # Master's 2026-12-13 report: session A ongoing (swaps re-arm
+        # last-handoff.json), unrelated session B starts and is seeded with
+        # A's document. A live lane owns its document; B must see nothing.
+        e = self._engine()
+        self._finalize_doc(e)
+        # The authoring lane takes another turn: its liveness stamp is fresh.
+        hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="still working")
+        b_sid = self.sid + "-unrelated"
+        self._engine(b_sid)
+        self.assertIsNone(
+            hook_mod.pre_llm_call_handler(session_id=b_sid, user_message="new task"),
+            "a live lane must not bleed its document into an unrelated session")
+
+    def test_tool_call_keeps_the_lane_alive(self):
+        # Long autonomous turns (tool calls without user turns) must keep
+        # suppressing the pointer too.
+        e = self._engine()
+        self._finalize_doc(e)
+        hook_mod.pre_tool_call_handler(tool_name="read_file", session_id=self.sid)
+        b_sid = self.sid + "-unrelated"
+        self._engine(b_sid)
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=b_sid,
+                                                        user_message="new task"))
+
+    def test_quiet_lane_still_gets_the_pointer(self):
+        # Dead-lane net preserved: the author fell silent past the idle
+        # window, so the next new session inherits the pointer.
+        e = self._engine()
+        doc = self._finalize_doc(e)
+        stamp = self.home / "handoffs" / "live" / self.sid
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        os.utime(stamp, (time.time() - 3600,) * 2)  # silent for an hour
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="continue?")
+        self.assertIsNotNone(got)
+        self.assertIn("Prior handoff pointer", got["context"])
+        self.assertIn(str(doc), got["context"])
+
+    def test_unstamped_author_still_gets_the_pointer(self):
+        # Backward compat: an author that predates the fix has no stamp file
+        # at all — the pointer behaves exactly as before.
+        rec = {"session_id": "legacy-author", "path": "/tmp/legacy.md",
+               "ts": time.time() - 3600, "chars": 10}
+        (self.home / "handoffs" / "last-handoff.json").write_text(json.dumps(rec))
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="continue?")
+        self.assertIsNotNone(got)
+        self.assertIn("Prior handoff pointer", got["context"])
+
+    def test_lane_stamp_touch_is_throttled(self):
+        # Hot path guard: repeated hook calls produce at most one touch per
+        # throttle window (verified via the throttle map, not file mtimes).
+        self._engine()
+        hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="one")
+        first = hook_mod._lane_stamped_at[self.sid]
+        hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="two")
+        self.assertEqual(hook_mod._lane_stamped_at[self.sid], first)
 
 
 class HandoffEnforcementTests(unittest.TestCase):
