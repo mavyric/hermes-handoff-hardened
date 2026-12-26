@@ -1156,7 +1156,11 @@ class HandoffContextEngine(ContextEngine):
         try:
             self.handoff_dir.mkdir(parents=True, exist_ok=True)
             payload = {"session_id": self.session_id, "path": str(path_str or ""),
-                       "ts": time.time(), "chars": len(content or "")}
+                       "ts": time.time(), "chars": len(content or ""),
+                       "slug": Path(path_str or "").stem if path_str else "",
+                       "parent_session_id": self.store.get_prior_pointer_author(
+                           self.session_id),
+                       "claimed_by": None}
             (self.handoff_dir / "last-handoff.json").write_text(
                 json.dumps(payload), encoding="utf-8")
         except OSError as exc:

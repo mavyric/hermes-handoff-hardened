@@ -253,10 +253,20 @@ class HandoffStore:
             if old is None:
                 return
             new = _entry(new_session_id)
-            for key in ("last_handoff", "swapped_at"):
+            for key in ("last_handoff", "swapped_at", "prior_pointer_author"):
                 if old.get(key) is not None:
                     new[key] = old[key]
             new["swap_count"] = max(new["swap_count"], old["swap_count"])
+
+    def get_prior_pointer_author(self, session_id: str) -> Optional[str]:
+        """Author session whose prior-handoff pointer this session claimed."""
+        with _LOCK:
+            return _entry(session_id).get("prior_pointer_author")
+
+    def set_prior_pointer_author(self, session_id: str, author_id: str) -> None:
+        """Bind a session to one prior-handoff lineage (claim gate)."""
+        with _LOCK:
+            _entry(session_id)["prior_pointer_author"] = author_id
 
     def set_real_reading(self, session_id: str, prompt_tokens: int, own_tokens: int,
                          context_length: int = 0) -> None:

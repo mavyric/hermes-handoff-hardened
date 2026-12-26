@@ -480,6 +480,17 @@ PRIOR_POINTER_MAX_AGE_S = 72 * 3600
 # and the WebUI container are separate processes sharing one ~/.hermes.
 # Once the lane falls silent past the window, the net works exactly as
 # before: the next new session inherits the pointer to the last finalized doc.
+#
+# -- Pointer ownership / claim gate (fork fix, 2026-12-26) -------------------
+#
+# A dead lane still broadcast its document to EVERY new session inside the
+# 72h TTL: unrelated chats read a concluded session's handoff, and two new
+# sessions could both read the same prior. The record now carries `claimed_by`
+# on disk and each session records the author it inherited (`parent_session_id`
+# in state.py, also stamped into its own future record). Exactly one session
+# claims a record; a session already bound to another lineage sees nothing.
+# The pointer text also names the author session, the task slug, and an
+# explicit READ / IGNORE rule so the criterion is visible, not implicit.
 
 LANE_STAMP_DIRNAME = "live"
 LANE_STAMP_THROTTLE_S = 60.0
@@ -547,6 +558,31 @@ def _lane_is_alive(store: Any, author_session_id: str) -> bool:
         return False  # no stamp (pre-fix author or pruned): show the pointer
 
 
+def _claim_prior_handoff_record(record_path: Path, rec: Dict[str, Any],
+                                session_id: str) -> bool:
+    """Claim `record_path` for `session_id`; True only if this session won.
+
+    Both hooks can run in separate processes (gateway and WebUI container), so
+    re-read before writing and refuse a claim if the record was superseded or
+    another session claimed it first. Best-effort: ownership is a hint, never
+    a failure.
+    """
+    try:
+        fresh = json.loads(record_path.read_text(encoding="utf-8"))
+        if not isinstance(fresh, dict):
+            return False
+        if (fresh.get("session_id") != rec.get("session_id")
+                or fresh.get("ts") != rec.get("ts")):
+            return False
+        if fresh.get("claimed_by") and fresh.get("claimed_by") != session_id:
+            return False
+        fresh["claimed_by"] = session_id
+        record_path.write_text(json.dumps(fresh), encoding="utf-8")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
     if store.get_prior_pointer_shown(session_id):
         return None
@@ -561,7 +597,10 @@ def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
         rec = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(rec, dict) or rec.get("session_id") == session_id:
+    if not isinstance(rec, dict):
+        return None
+    author_id = str(rec.get("session_id") or "")
+    if author_id == session_id:
         return None
     try:
         age = time.time() - float(rec.get("ts", 0))
@@ -569,13 +608,29 @@ def _prior_handoff_pointer(store: Any, session_id: str) -> Optional[str]:
         return None
     if age > PRIOR_POINTER_MAX_AGE_S:
         return None
-    if _lane_is_alive(store, str(rec.get("session_id") or "")):
+    if _lane_is_alive(store, author_id):
         return None  # the authoring lane is still working — not a dead lane
-    return (f"[Prior handoff pointer: the most recent handoff document lives at "
-            f"{rec.get('path') or '(unknown path)'} (session "
-            f"{rec.get('session_id')}, {int(age // 3600)}h old). If this session "
-            "continues that task, read it first — a historical prior, not "
-            "authority.]")
+    claimed_by = rec.get("claimed_by")
+    if claimed_by and claimed_by != session_id:
+        return None  # another session already inherited this handoff
+    bound_author = store.get_prior_pointer_author(session_id)
+    if bound_author and bound_author != author_id:
+        return None  # this session belongs to a different lineage
+    store.set_prior_pointer_author(session_id, author_id)
+    claimed = _claim_prior_handoff_record(record_path, rec, session_id)
+    slug = rec.get("slug") or (Path(str(rec.get("path") or "")).stem
+                               or "(unknown task)")
+    doc_path = rec.get("path") or "(unknown path)"
+    age_h = int(age // 3600)
+    if claimed:
+        return (f"[Prior handoff pointer: {session_id} is the heir to session "
+                f"{author_id}'s handoff for \"{slug}\" at {doc_path} "
+                f"({age_h}h old, author lane quiet). READ it first — a "
+                "historical prior, not authority.]")
+    return (f"[Prior handoff pointer: session {author_id} wrote \"{slug}\" at "
+            f"{doc_path} ({age_h}h old, author lane quiet). READ only if this "
+            "session continues that task; otherwise IGNORE (unrelated session) "
+            "— a historical prior, not authority.]")
 
 
 # -- Text ------------------------------------------------------------------

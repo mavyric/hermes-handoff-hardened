@@ -1322,6 +1322,85 @@ class MidTurnDeathFixTests(unittest.TestCase):
         hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="two")
         self.assertEqual(hook_mod._lane_stamped_at[self.sid], first)
 
+    def _quiet_author(self):
+        stamp = self.home / "handoffs" / "live" / self.sid
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        os.utime(stamp, (time.time() - 3600,) * 2)
+
+    # -- F5: pointer ownership / claim gate (fork fix 2026-12-26) -----------
+
+    def test_pointer_names_author_session_task_and_claims_record(self):
+        e = self._engine()
+        doc = self._finalize_doc(e)
+        self._quiet_author()
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="continue?")
+        self.assertIsNotNone(got)
+        self.assertIn(self.sid, got["context"])
+        self.assertIn(str(doc), got["context"])
+        self.assertIn("READ it first", got["context"])
+        rec = json.loads((self.home / "handoffs" / "last-handoff.json").read_text())
+        self.assertEqual(rec["slug"], "h")
+        self.assertEqual(rec["claimed_by"], heir)
+        self.assertEqual(state_mod.HandoffStore().get_prior_pointer_author(heir),
+                         self.sid)
+        # The heir's own future record carries the lineage forward.
+        e_heir = self._engine(heir)
+        state_mod.HandoffStore().set_phase(heir, state_mod.PHASE_AUTHORING)
+        e_heir.handle_tool_call("finalize_handoff", {"confirm": True, "path": str(doc)})
+        rec2 = json.loads((self.home / "handoffs" / "last-handoff.json").read_text())
+        self.assertEqual(rec2["parent_session_id"], self.sid)
+        self.assertIsNone(rec2["claimed_by"])
+
+    def test_claimed_pointer_is_not_broadcast_to_other_sessions(self):
+        e = self._engine()
+        self._finalize_doc(e)
+        self._quiet_author()
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="hi")
+        self.assertIsNotNone(got)
+        self.assertIn("heir", got["context"])
+        for other in ("unrelated-a", "unrelated-b"):
+            self._engine(other)
+            self.assertIsNone(
+                hook_mod.pre_llm_call_handler(session_id=other, user_message="new task"),
+                "one dead-lane pointer has exactly one heir")
+
+    def test_pointer_text_gives_read_ignore_rule_when_unclaimed(self):
+        from unittest.mock import patch
+        rec = {"session_id": "legacy-author", "path": "/tmp/basalt-port.md",
+               "ts": time.time() - 3600, "chars": 10, "claimed_by": None}
+        (self.home / "handoffs" / "last-handoff.json").write_text(json.dumps(rec))
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        # Read-only record (or a lost claim race) falls back to the advisory rule.
+        with patch.object(hook_mod, "_claim_prior_handoff_record", return_value=False):
+            got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="hi")
+        self.assertIsNotNone(got)
+        self.assertIn("legacy-author", got["context"])
+        self.assertIn("basalt-port.md", got["context"])
+        self.assertIn("READ only if this session continues that task", got["context"])
+        self.assertIn("IGNORE", got["context"])
+
+    def test_session_bound_to_another_lineage_ignores_older_record(self):
+        rec = {"session_id": "author-a", "path": "/tmp/a.md",
+               "ts": time.time() - 3600, "chars": 10, "claimed_by": None}
+        (self.home / "handoffs" / "last-handoff.json").write_text(json.dumps(rec))
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        state_mod.HandoffStore().set_prior_pointer_author(heir, "other-author")
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=heir,
+                                                        user_message="hi"))
+
+    def test_pointer_author_survives_session_id_rotation(self):
+        store = state_mod.HandoffStore()
+        store.set_prior_pointer_author("old-sid", "author-a")
+        store.inherit("old-sid", "new-sid")
+        self.assertEqual(store.get_prior_pointer_author("new-sid"), "author-a")
+
 
 class HandoffEnforcementTests(unittest.TestCase):
     """The enforced authoring transaction (Dec 2026 fix for the 4-lossy-
