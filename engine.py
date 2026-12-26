@@ -1153,6 +1153,7 @@ class HandoffContextEngine(ContextEngine):
         Best-effort: a failed write must never block a swap or finalize."""
         if not self.handoff_dir:
             return
+        from .state import atomic_write_json, prior_record_lock
         try:
             self.handoff_dir.mkdir(parents=True, exist_ok=True)
             payload = {"session_id": self.session_id, "path": str(path_str or ""),
@@ -1161,9 +1162,9 @@ class HandoffContextEngine(ContextEngine):
                        "parent_session_id": self.store.get_prior_pointer_author(
                            self.session_id),
                        "claimed_by": None}
-            (self.handoff_dir / "last-handoff.json").write_text(
-                json.dumps(payload), encoding="utf-8")
-        except OSError as exc:
+            with prior_record_lock(self.handoff_dir):
+                atomic_write_json(self.handoff_dir / "last-handoff.json", payload)
+        except (OSError, ValueError) as exc:
             logger.debug("Handoff: could not write last-handoff.json: %s", exc)
 
     def _swap_in_handoff(self, messages: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:

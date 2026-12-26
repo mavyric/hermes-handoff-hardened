@@ -1340,7 +1340,8 @@ class MidTurnDeathFixTests(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertIn(self.sid, got["context"])
         self.assertIn(str(doc), got["context"])
-        self.assertIn("READ it first", got["context"])
+        self.assertIn("is the heir", got["context"])
+        self.assertIn("READ if continuing", got["context"])
         rec = json.loads((self.home / "handoffs" / "last-handoff.json").read_text())
         self.assertEqual(rec["slug"], "h")
         self.assertEqual(rec["claimed_by"], heir)
@@ -1400,6 +1401,57 @@ class MidTurnDeathFixTests(unittest.TestCase):
         store.set_prior_pointer_author("old-sid", "author-a")
         store.inherit("old-sid", "new-sid")
         self.assertEqual(store.get_prior_pointer_author("new-sid"), "author-a")
+
+    def test_inherit_preserves_prebound_author_and_copies_shown(self):
+        store = state_mod.HandoffStore()
+        store.set_prior_pointer_author("old-sid", "author-a")
+        store.set_prior_pointer_shown("old-sid")
+        store.set_prior_pointer_author("new-sid", "author-b")
+        store.inherit("old-sid", "new-sid")
+        self.assertEqual(store.get_prior_pointer_author("new-sid"), "author-b")
+        self.assertTrue(store.get_prior_pointer_shown("new-sid"))
+
+    def test_live_then_quiet_lane_does_not_burn_the_pointer(self):
+        e = self._engine()
+        self._finalize_doc(e)
+        # The author takes another turn so its liveness stamp is fresh.
+        hook_mod.pre_llm_call_handler(session_id=self.sid, user_message="still working")
+        heir = self.sid + "-heir"
+        self._engine(heir)
+        # Author still active: pointer suppressed, but `shown` stays False.
+        self.assertIsNone(hook_mod.pre_llm_call_handler(session_id=heir,
+                                                        user_message="early"))
+        self.assertFalse(state_mod.HandoffStore().get_prior_pointer_shown(heir))
+        self._quiet_author()
+        got = hook_mod.pre_llm_call_handler(session_id=heir, user_message="later")
+        self.assertIsNotNone(got)
+        self.assertIn("is the heir", got["context"])
+
+    def test_concurrent_claims_pick_exactly_one_heir(self):
+        import threading
+        e = self._engine()
+        self._finalize_doc(e)
+        self._quiet_author()
+        sids = [f"{self.sid}-race-{i}" for i in range(4)]
+        for sid in sids:
+            self._engine(sid)
+        barrier = threading.Barrier(len(sids))
+        results = {}
+
+        def run(sid):
+            barrier.wait()
+            results[sid] = hook_mod.pre_llm_call_handler(session_id=sid,
+                                                         user_message="hi")
+
+        threads = [threading.Thread(target=run, args=(sid,)) for sid in sids]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        winners = [sid for sid, got in results.items() if got is not None]
+        self.assertEqual(len(winners), 1, f"expected one heir, got {winners}")
+        rec = json.loads((self.home / "handoffs" / "last-handoff.json").read_text())
+        self.assertEqual(rec["claimed_by"], winners[0])
 
 
 class HandoffEnforcementTests(unittest.TestCase):

@@ -29,9 +29,19 @@ lost, which is harmless — just re-trigger ``/self-handoff``. The handoff
 """
 
 import builtins
+import contextlib
+import json
+import os
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
+
+try:  # POSIX cross-process lock; claimed pointer is shared by gateway + WebUI
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 PHASE_NORMAL = "normal"
 PHASE_AUTHORING = "authoring"
@@ -48,6 +58,50 @@ if _shared is None:
 
 _LOCK = _shared["lock"]
 _STATE: Dict[str, dict] = _shared["state"]
+
+
+@contextlib.contextmanager
+def prior_record_lock(handoff_dir: Any):
+    """Cross-process exclusive lock around last-handoff.json read-modify-write.
+
+    The gateway and the WebUI container are separate processes on the same
+    ~/.hermes, so an in-process lock cannot prevent two sessions from claiming
+    the same pointer simultaneously. Best-effort: lock failure never fails a
+    turn.
+    """
+    if fcntl is None:
+        yield
+        return
+    try:
+        base = Path(handoff_dir) if not isinstance(handoff_dir, Path) else handoff_dir
+        base.mkdir(parents=True, exist_ok=True)
+        with open(base / "last-handoff.lock", "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        yield  # ownership is a hint, never a failure
+
+
+def atomic_write_json(path: Any, payload: dict) -> None:
+    """Atomically replace a JSON file so concurrent readers never see a torn write."""
+    target = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=".last-handoff-", suffix=".tmp",
+                               dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _entry(session_id: str) -> dict:
@@ -254,8 +308,10 @@ class HandoffStore:
                 return
             new = _entry(new_session_id)
             for key in ("last_handoff", "swapped_at", "prior_pointer_author"):
-                if old.get(key) is not None:
+                if old.get(key) is not None and new.get(key) is None:
                     new[key] = old[key]
+            if old.get("prior_pointer_shown"):
+                new["prior_pointer_shown"] = True
             new["swap_count"] = max(new["swap_count"], old["swap_count"])
 
     def get_prior_pointer_author(self, session_id: str) -> Optional[str]:
